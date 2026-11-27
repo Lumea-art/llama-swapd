@@ -16,10 +16,37 @@ use crate::swap::backend::{BackendKind, SwapBackend};
 use crate::swap::file_backend::FileBackend;
 use crate::swap::zram_backend::ZramBackend;
 
+/// Transparent Huge Page policy applied to the benchmark buffer, so the
+/// THP-vs-reclaim-granularity interaction can be measured directly
+/// (DESIGN.md §5.7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ThpMode {
+    /// MADV_HUGEPAGE: allow 2 MiB pages (requires THP=madvise/always).
+    On,
+    /// MADV_NOHUGEPAGE: force 4 KiB granularity — precise reclaim.
+    Off,
+    /// Leave the buffer on the process/global THP default.
+    Inherit,
+}
+
+impl ThpMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            "inherit" => Ok(Self::Inherit),
+            other => Err(Error::Config(format!(
+                "unknown thp mode {other:?} (on|off|inherit)"
+            ))),
+        }
+    }
+}
+
 pub struct BenchParams {
     pub size_mb: usize,
     pub block_mb: usize,
     pub backend: BackendKind,
+    pub thp: ThpMode,
     pub swap_dir: String,
     pub zram_device: String,
     pub rounds: usize,
@@ -35,7 +62,10 @@ pub fn run(params: BenchParams) -> Result<()> {
         return Err(Error::Other("--size-mb smaller than --block-mb".into()));
     }
 
-    let addr = alloc_buffer(total)?;
+    let (addr, map_ptr, map_len) = alloc_buffer(total, params.thp)?;
+    if params.thp != ThpMode::Inherit {
+        advise::hugepage_advise(addr, total, params.thp == ThpMode::On)?;
+    }
     fill_pattern(addr, total, page);
     let sums: Vec<u64> = (0..n_blocks)
         .map(|b| fnv64(block_slice(addr, b, block_len)))
@@ -46,10 +76,11 @@ pub fn run(params: BenchParams) -> Result<()> {
         BackendKind::Zram => Arc::new(ZramBackend::open(Path::new(&params.zram_device))?),
     };
     println!(
-        "bench-dummy: {n_blocks} blocks x {} KiB = {} MiB, backend={:?}, rounds={}, verify={}",
+        "bench-dummy: {n_blocks} blocks x {} KiB = {} MiB, backend={:?}, thp={:?}, rounds={}, verify={}",
         block_len / 1024,
         params.size_mb,
         params.backend,
+        params.thp,
         params.rounds,
         params.verify
     );
@@ -107,18 +138,27 @@ pub fn run(params: BenchParams) -> Result<()> {
         );
     }
 
-    unsafe {
-        nix::sys::mman::munmap(
-            std::ptr::NonNull::new(addr as *mut _).expect("mmap addr is never null"),
-            total,
-        )?;
-    }
+    unsafe { nix::sys::mman::munmap(map_ptr, map_len)? };
     Ok(())
 }
 
-fn alloc_buffer(len: usize) -> Result<usize> {
-    let length =
-        std::num::NonZeroUsize::new(len).ok_or_else(|| Error::Other("zero-size mmap".into()))?;
+const HPAGE: usize = 2 * 1024 * 1024;
+
+/// Allocate the anonymous buffer. For explicit THP modes the mapping is
+/// oversized and the start is 2 MiB-aligned, so MADV_HUGEPAGE/NOHUGEPAGE can
+/// actually take effect (THP needs PMD-aligned ranges). Returns the aligned
+/// address plus the original mapping handle for munmap.
+fn alloc_buffer(
+    len: usize,
+    thp: ThpMode,
+) -> Result<(usize, std::ptr::NonNull<std::ffi::c_void>, usize)> {
+    let map_len = if thp == ThpMode::Inherit {
+        len
+    } else {
+        len + HPAGE
+    };
+    let length = std::num::NonZeroUsize::new(map_len)
+        .ok_or_else(|| Error::Other("zero-size mmap".into()))?;
     let ptr = unsafe {
         nix::sys::mman::mmap_anonymous(
             None,
@@ -127,7 +167,12 @@ fn alloc_buffer(len: usize) -> Result<usize> {
             nix::sys::mman::MapFlags::MAP_PRIVATE,
         )?
     };
-    Ok(ptr.as_ptr() as usize)
+    let addr = if thp == ThpMode::Inherit {
+        ptr.as_ptr() as usize
+    } else {
+        advise::align_up(ptr.as_ptr() as usize, HPAGE)
+    };
+    Ok((addr, ptr, map_len))
 }
 
 fn block_slice<'a>(addr: usize, block: usize, len: usize) -> &'a [u8] {

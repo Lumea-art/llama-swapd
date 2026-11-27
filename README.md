@@ -83,6 +83,10 @@ Each roadmap stage has a standalone harness — no model required for the first 
 # MADV_DONTNEED really drops pages and that the backend round-trips bytes
 ./target/release/llama-swapd bench-dummy --size-mb 128 --block-mb 8 --backend file
 ./target/release/llama-swapd bench-dummy --backend zram --zram-device /dev/zram1   # setup_zram.sh --raw
+# THP interaction (2 MiB pages vs precise 4 KiB reclaim — see DESIGN.md §5.7)
+sudo tools/tune_memory.sh report       # THP/zram/PSI state + recommendations
+./target/release/llama-swapd bench-dummy --thp off --backend file
+./target/release/llama-swapd bench-dummy --thp on  --backend file
 
 # Week 2 — restore vs cold re-prefill on a live server
 tools/bench.sh
@@ -109,6 +113,7 @@ Every field is optional and defaults are built in; see
 - [x] Slot save/erase/restore via llama-server HTTP API (`slots`)
 - [x] Restore proxy + `/__kvswapd/*` endpoints (`run`)
 - [x] Generational-LRU block manager, file/zram backends, madvise executor (`bench-dummy`)
+- [x] Memory-tuning playbook: THP policy, zram algorithm switching, madvise matrix (`tools/tune_memory.sh`, `bench-dummy --thp`, DESIGN.md §5.7)
 - [ ] End-to-end validation: Jetson Orin + 7B model, 4 GB free, 32K context
 - [ ] V2: block-granularity eviction via LD_PRELOAD shim ([DESIGN.md §6](docs/DESIGN.md))
 - [ ] V2: batched restore, lz4/zstd compression self-tuning

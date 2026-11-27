@@ -20,13 +20,16 @@ Target: trigger mode < 10 ms from pressure onset.
 
 Method: anonymous buffer, per-block pattern fill → backend put →
 MADV_DONTNEED → verify pages dropped (reads return zeros) → backend get →
-verify checksums. Report the tool's own table.
+verify checksums. Report the tool's own table. Run each cell twice, with
+`--thp off` (precise 4 KiB reclaim) and `--thp on` (2 MiB pages), to measure
+the THP-vs-reclaim interaction from DESIGN.md §5.7.
 
-| Device | Backend | block size | swap_out MiB/s | restore MiB/s | retained pages | checksum errors |
-|---|---|---|---|---|---|---|
-| — | file (zram fs) | — | — | — | — | — |
-| — | zram raw | — | — | — | — | — |
-| — | file (SSD) | — | — | — | — | — |
+| Device | THP mode | Backend | block size | swap_out MiB/s | restore MiB/s | retained pages | checksum errors |
+|---|---|---|---|---|---|---|---|
+| — | off | file (zram fs) | — | — | — | — | — |
+| — | on | file (zram fs) | — | — | — | — | — |
+| — | off | zram raw | — | — | — | — | — |
+| — | off | file (SSD) | — | — | — | — | — |
 
 Target: round-trip < 5 ms/MB on zram; retained = 0 (pages really dropped);
 checksum errors = 0.

@@ -110,6 +110,11 @@ struct BenchDummyArgs {
     #[arg(long, default_value = "file")]
     backend: String,
 
+    /// Transparent Huge Page policy for the buffer: on (MADV_HUGEPAGE),
+    /// off (MADV_NOHUGEPAGE, precise 4 KiB reclaim) or inherit.
+    #[arg(long, default_value = "inherit")]
+    thp: String,
+
     /// Directory for the file backend.
     #[arg(long, default_value = "/tmp/kvswapd-bench")]
     swap_dir: String,
@@ -252,6 +257,7 @@ fn bench_dummy(args: BenchDummyArgs) -> Result<()> {
         size_mb: args.size_mb,
         block_mb: args.block_mb,
         backend,
+        thp: bench::ThpMode::parse(&args.thp)?,
         swap_dir: args.swap_dir,
         zram_device: args.zram_device,
         rounds: args.rounds,

@@ -118,6 +118,49 @@ Trade-offs accepted in the MVP:
 - The proxy buffers request bodies (LLM requests are small JSON) and streams responses (SSE passes through untouched — `transfer-encoding` and `content-length` are stripped per hop).
 - llama-server's `/slots` response does not expose last-use time; the daemon builds its own LRU view by polling `/slots` (default 2 s) and tracking processing→idle transitions.
 
+### 5.7 Tuning playbook — THP, zram algorithms, madvise combinations
+
+The tuning surface is small but easy to get wrong; `tools/tune_memory.sh`
+reports and applies it, `bench-dummy --thp` measures the interaction, and
+`docs/bench.md` records the numbers.
+
+**THP (transparent huge pages).** THP is both friend and enemy for a swap
+daemon:
+
+- *Enemy:* reclaim granularity becomes 2 MiB. `MADV_DONTNEED` over part of a
+  huge page forces the kernel to split it (a soft-latency spike, precisely
+  what a daemon trying to keep tail latency flat should avoid), and
+  khugepaged later re-collapses the freshly re-faulted zero pages of an
+  evicted region — spending memory and CPU on pages we deliberately dropped.
+- *Friend:* the restored hot working window benefits from 2 MiB pages
+  (fewer TLB misses on the attention hot path).
+
+Policy: run the system with `THP=madvise` (never `always`), and steer per
+region — `MADV_NOHUGEPAGE` on cold/evictable regions for precise 4 KiB
+reclaim, `MADV_HUGEPAGE` on the protected active window. `THP=never` is the
+most conservative fallback (no khugepaged interference at all, no TLB
+benefit); `tools/tune_memory.sh report` picks between the two based on
+measured workload. Explicit THP modes need PMD-aligned (2 MiB) ranges —
+`bench-dummy` aligns its buffer accordingly when `--thp` is used.
+
+**zram algorithm selection.** lz4 is the default (best decompression
+throughput, which is what restore latency feels); zstd only when cores are
+idle and compressed footprint is the binding constraint. KV data is
+high-dimensional float and may compress far worse than text — measure per
+model (docs/bench.md §4) before sizing, and re-measure after llama.cpp
+quantization changes. Note a device can host several zram devices with
+different algorithms (`zramctl -f`); keep one per tier if you profile.
+
+**madvise/mlock combination matrix.**
+
+| Call | Semantics | Use in kvswapd | Trap |
+|---|---|---|---|
+| `MADV_DONTNEED` | drop resident pages now (anon → zeros on next access) | deterministic eviction, after data is saved | anon data does NOT fault back; THP split cost |
+| `MADV_FREE` | lazily freeable; reads keep returning old data until pressure | **not used** — "freed" memory may never come back | fake-release semantics mislead accounting |
+| `MADV_WILLNEED` | prefetch (meaningful for file-backed ranges) | V2 restore pre-warm of the staging mapping | no-op on anonymous memory |
+| `MADV_HUGEPAGE` / `MADV_NOHUGEPAGE` | THP policy for the range | hot window on / cold region off | HUGEPAGE fails (EINVAL) under THP=never |
+| `mlock` / `munlock` | pin pages in RAM | protect the active window from our own evictor and kernel reclaim | RLIMIT_MEMLOCK caps; pinned pages defeat swap |
+
 ## 6. V2: block granularity via an injected shim
 
 The design keeps the daemon sidecar-shaped while getting real addresses:
@@ -164,6 +207,7 @@ Harnesses ship with the code (`docs/bench.md` records results):
 
 - PSI: [Documentation/accounting/psi.rst](https://docs.kernel.org/accounting/psi.html)
 - zram: [Documentation/admin-guide/blockdev/zram.rst](https://docs.kernel.org/admin-guide/blockdev/zram.html)
+- THP: [Documentation/admin-guide/mm/transhuge.rst](https://docs.kernel.org/admin-guide/mm/transhuge.html)
 - llama.cpp server: slots API (`--slot-save-path`, `/slots`), [#17107](https://github.com/ggml-org/llama.cpp/issues/17107)
 - mzCache: KV cache swapping for unified-memory edge devices (paper; no public code)
 - LMCache: <https://github.com/LMCache/LMCache>
