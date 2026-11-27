@@ -1,0 +1,54 @@
+# llama-swapd configuration example.
+# Copy it (e.g. /etc/kvswapd.toml) and pass --config. Every field is
+# optional; the values below are the defaults.
+
+[psi]
+# Pressure file. Triggers need root + Linux >= 5.2; without them the daemon
+# falls back to periodic sampling.
+source = "/proc/pressure/memory"
+# Trigger: wake when tasks stall >= stall_us within a window_us window.
+trigger_stall_us = 50000
+trigger_window_us = 1000000
+# Fallback sampling.
+sample_interval_ms = 200
+sample_threshold_avg10 = 20.0
+
+[swap]
+# "slot" (MVP, llama-server HTTP API) or "block" (V2, needs the shim).
+mode = "slot"
+# Storage backend for kvswapd-managed blocks: "file" or "zram".
+backend = "file"
+# Ideally the zram-backed mount created by tools/setup_zram.sh.
+swap_dir = "/var/cache/kvswapd"
+# Dedicated zram device for backend = "zram" (tools/setup_zram.sh --raw).
+zram_device = "/dev/zram0"
+# Slots idle longer than this become eviction candidates.
+cold_age_ms = 30000
+max_evict_per_event = 1
+# Hysteresis: min delay between two pressure-driven evictions.
+min_evict_interval_ms = 2000
+# POST ?action=erase after a successful save (frees resident KV).
+erase_after_save = true
+
+[llama]
+host = "127.0.0.1"
+port = 8080
+startup_timeout_secs = 60
+# How often to poll /slots to track idleness (LRU basis).
+slots_poll_ms = 2000
+connect_timeout_secs = 5
+
+[proxy]
+# Reverse proxy in front of llama-server; restores swapped slots before
+# forwarding requests. Point clients at `listen` instead of llama.port.
+enabled = true
+listen = "127.0.0.1:8081"
+
+[restore]
+# Block-mode restore worker pool (V2).
+workers = 1
+# Lock restored blocks in RAM.
+mlock = false
+
+[log]
+level = "info"

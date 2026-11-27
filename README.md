@@ -1,0 +1,129 @@
+# llama-swapd
+
+**An on-device KV-cache swap daemon for [llama.cpp](https://github.com/ggml-org/llama.cpp) on memory-constrained edge devices.**
+
+llama-swapd runs as a sidecar next to `llama-server`. It watches kernel memory-pressure signals (PSI), and when the device comes under pressure it *swaps out* the KV cache of cold conversations to compressed RAM (zram) or SSD. When the next request arrives, it restores the saved state instead of letting the server re-prefill the whole prompt from scratch.
+
+> **Status: work in progress (v0.1.0).** The MVP is slot-granularity: it uses llama-server's public slot save/restore API and touches no llama.cpp code and no kernel code. See [docs/DESIGN.md](docs/DESIGN.md) for the full design and the V2 (block-granularity) plan.
+
+## Why
+
+On edge hardware (2–8 GB RAM — Jetson, Raspberry Pi, phones), a long context is often the difference between "runs" and "doesn't run", and a cold re-prefill of a multi-K-token prompt costs seconds of TTFT. Restoring a saved slot is an order of magnitude faster (community measurements: save ≈ 211 ms / restore ≈ 87 ms for a 4K-token slot vs ≈ 9.9 s cold re-prefill), and the mzCache paper reports **2.1–5.5× TTFT improvements** from the same idea on edge devices.
+
+Why a sidecar, and not a llama.cpp feature?
+
+- llama.cpp upstream declined auto-persisting slot state ([#17107](https://github.com/ggml-org/llama.cpp/issues/17107), closed as not planned) — deliberately leaving *mechanism vs policy* to the outside. A daemon is exactly that outside.
+- Swap policy (when, what, where) is device- and workload-specific; it does not belong inside an inference engine.
+- PSI/zram/madvise are stock Linux kernel interfaces: no kernel patches, no forks, nothing exotic to maintain.
+
+## How it works
+
+```text
+                ┌───────────────────── edge device (2–8 GB) ─────────────────────┐
+                │                                                                │
+ client ──────▶ │  ┌───────────────┐  restore-before-forward  ┌────────────────┐ │
+ (OpenAI API)   │  │  llama-swapd  │ ────────────────────────▶ │ llama-server   │ │
+                │  │               │ ◀──────────────────────── │ (--slot-save-  │ │
+                │  │  PSI watcher  │  GET /slots, save/erase   │   path)        │ │
+                │  │  slot LRU     │                           └───────┬────────┘ │
+                │  │  proxy :8081  │                                   │ slot     │
+                │  └──────┬────────┘                                   │ files    │
+                │         │ PSI (/proc/pressure/memory)                ▼          │
+                │         └─────────────────────────────────────▶ ┌──────────────┐
+                │                                                 │ zram (lz4)   │
+                │                                                 │ or SSD dir   │
+                │                                                 └──────────────┘
+                └────────────────────────────────────────────────────────────────┘
+```
+
+1. A poller tracks slot idleness (`GET /slots`) — the LRU basis.
+2. The PSI watcher (kernel trigger via `poll()`, or a sampling fallback) reports memory pressure.
+3. Under pressure, the evictor picks the coldest **idle** slot and asks llama-server to `save` its KV to the zram-backed dir, then `erase` the resident copy — DRAM is freed.
+4. Clients talk to the built-in proxy. Before forwarding a request, the proxy restores any swapped-out slot, so the model continues from warm KV instead of re-prefilling.
+
+## Quickstart
+
+```bash
+# 1. build (Linux; tested on x86_64 and aarch64)
+cargo build --release
+
+# 2. provision a dedicated zram device as compressed swap storage (root)
+sudo tools/setup_zram.sh 2G lz4        # mounts /var/cache/kvswapd
+
+# 3. start llama-server with slot persistence enabled
+llama-server -m <model>.gguf -c 16384 -np 2 \
+    --slot-save-path /var/cache/kvswapd --port 8080
+
+# 4. start the daemon (restore proxy listens on 127.0.0.1:8081)
+./target/release/llama-swapd run
+
+# 5. point clients at the proxy, not at llama-server
+curl http://127.0.0.1:8081/v1/chat/completions -d '...'
+```
+
+Inspect and poke slots manually:
+
+```bash
+llama-swapd slots                       # list slots
+llama-swapd slots --evict 0             # save + erase slot 0
+llama-swapd slots --restore 0           # restore slot 0
+curl http://127.0.0.1:8081/__kvswapd/status
+```
+
+## Verification
+
+Each roadmap stage has a standalone harness — no model required for the first and third:
+
+```bash
+# Week 1 — PSI wake-up latency (PSI trigger fires under memory pressure)
+./target/release/llama-swapd psi-test
+#   in another terminal: stress-ng --vm 1 --vm-bytes 80% --timeout 30s
+
+# Week 3 — swap round-trip throughput on dummy buffers; also proves that
+# MADV_DONTNEED really drops pages and that the backend round-trips bytes
+./target/release/llama-swapd bench-dummy --size-mb 128 --block-mb 8 --backend file
+./target/release/llama-swapd bench-dummy --backend zram --zram-device /dev/zram1   # setup_zram.sh --raw
+
+# Week 2 — restore vs cold re-prefill on a live server
+tools/bench.sh
+```
+
+Recorded numbers live in [docs/bench.md](docs/bench.md).
+
+## Configuration
+
+Every field is optional and defaults are built in; see
+[config/kvswapd.toml.example](config/kvswapd.toml.example). CLI flags
+(`llama-swapd run --help`) override the config file.
+
+## Scope & limitations (MVP)
+
+- **Slot granularity** — eviction units are llama-server slots, not individual KV blocks. Block granularity needs an injected shim (V2, [DESIGN.md §6](docs/DESIGN.md)); a pure sidecar cannot call `madvise` on another process's address space.
+- **Restore-before-forward** — the proxy restores swapped slots before the request goes through; it does not (yet) predict *which* slot a request will use.
+- **PSI triggers need root** — otherwise the daemon falls back to 200 ms sampling (`some avg10` threshold), at slightly coarser reaction latency.
+- **Single llama-server instance**, localhost; no multi-node coordination (see [LMCache](https://github.com/LMCache/LMCache) for that niche).
+
+## Roadmap
+
+- [x] PSI watcher: kernel trigger + sampling fallback (`psi-test`)
+- [x] Slot save/erase/restore via llama-server HTTP API (`slots`)
+- [x] Restore proxy + `/__kvswapd/*` endpoints (`run`)
+- [x] Generational-LRU block manager, file/zram backends, madvise executor (`bench-dummy`)
+- [ ] End-to-end validation: Jetson Orin + 7B model, 4 GB free, 32K context
+- [ ] V2: block-granularity eviction via LD_PRELOAD shim ([DESIGN.md §6](docs/DESIGN.md))
+- [ ] V2: batched restore, lz4/zstd compression self-tuning
+
+## Design & related work
+
+- [docs/DESIGN.md](docs/DESIGN.md) — architecture, kernel-interface choices, memory-semantics notes, risks, V2 plan.
+- **mzCache** — the research this project engineering-izes (KV swap on unified-memory edge devices; no public code).
+- **LMCache** — KV offload/sharing for the vLLM ecosystem; a different (multi-node, vLLM-side) niche.
+- [PSI documentation](https://docs.kernel.org/accounting/psi.html) — the pressure interface llama-swapd is built on.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Hardware validation on real edge boards and compression profiling on real KV data are the two most valuable contributions right now.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
