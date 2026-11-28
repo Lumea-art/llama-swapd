@@ -6,6 +6,28 @@ llama-swapd runs as a sidecar next to `llama-server`. It watches kernel memory-p
 
 > **Status: work in progress (v0.1.0).** The MVP is slot-granularity: it uses llama-server's public slot save/restore API and touches no llama.cpp code and no kernel code. See [docs/DESIGN.md](docs/DESIGN.md) for the full design and the V2 (block-granularity) plan.
 
+## What this is / what it isn't
+
+**This is a policy layer.** It decides *when* KV state moves, *which* slot moves and
+*where* it lands, using llama.cpp's public slot API and stock Linux interfaces (PSI,
+zram, and `madvise` on files the daemon itself owns).
+
+**This is not a reimplementation of [mzCache](docs/PAPER_NOTES.md).** That paper gets
+its 2.1-5.5x by changing the engine: fine-grained shared KV buffers, restore overlapped
+with inference on unified memory, and custom attention kernels. A sidecar cannot
+`madvise(2)` or `mmap(MAP_FIXED)` another process's address space, so partial-KV
+eviction and overlapped restore are out of reach here by construction.
+
+| | mzCache | llama-swapd (MVP) |
+|---|---|---|
+| eviction unit | partial KV, fine-grained shared buffers | whole slot (`/slots` save/erase/restore) |
+| restore overlapped with inference | yes | no - restore completes before the request is forwarded |
+| engine / kernel changes | yes (Android, custom kernels) | none |
+| platform | Android | generic Linux |
+
+Same idea, policy side only. See [docs/PAPER_NOTES.md](docs/PAPER_NOTES.md) for the
+citation, what the paper actually does, and what a sidecar cannot reproduce.
+
 ## Why
 
 On edge hardware (2–8 GB RAM — Jetson, Raspberry Pi, phones), a long context is often the difference between "runs" and "doesn't run", and a cold re-prefill of a multi-K-token prompt costs seconds of TTFT. Restoring a saved slot is an order of magnitude faster (community measurements: save ≈ 211 ms / restore ≈ 87 ms for a 4K-token slot vs ≈ 9.9 s cold re-prefill), and the mzCache paper reports **2.1–5.5× TTFT improvements** from the same idea on edge devices.
@@ -121,7 +143,7 @@ Every field is optional and defaults are built in; see
 ## Design & related work
 
 - [docs/DESIGN.md](docs/DESIGN.md) — architecture, kernel-interface choices, memory-semantics notes, risks, V2 plan.
-- **mzCache** — the research this project engineering-izes (KV swap on unified-memory edge devices; no public code).
+- **[mzCache](docs/PAPER_NOTES.md)** — Yu, Kim, Park & Lee, *mzCache: On-Device LLM Memory Management under Multitasking*, MobiCom 2026 ([arXiv:2609.01338](https://arxiv.org/abs/2609.01338), [DOI](https://doi.org/10.1145/3795866.3844495)). The research this project is the policy-side engineering response to; notes and caveats in [docs/PAPER_NOTES.md](docs/PAPER_NOTES.md).
 - **LMCache** — KV offload/sharing for the vLLM ecosystem; a different (multi-node, vLLM-side) niche.
 - [PSI documentation](https://docs.kernel.org/accounting/psi.html) — the pressure interface llama-swapd is built on.
 
@@ -131,4 +153,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Hardware validation on real edge boards 
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](LICENSE).

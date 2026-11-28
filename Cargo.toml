@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.70"
 description = "On-device KV-cache swap daemon for llama.cpp on memory-constrained edge devices"
 readme = "README.md"
-license = "MIT"
+license = "Apache-2.0"
 keywords = ["llm", "llama-cpp", "kv-cache", "edge", "swap", "zram", "linux"]
 categories = ["command-line-utilities", "os::linux-apis"]
 
