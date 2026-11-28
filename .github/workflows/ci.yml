@@ -28,4 +28,4 @@ jobs:
       - name: Benchmark harness plan
         run: |
           bash -n tools/*.sh
-          ./tools/bench_matrix.sh --dry-run | grep -q 'kv_type,ctx,prompt_chars'
+          bash tools/bench_matrix.sh --dry-run | grep -q 'kv_type,ctx,prompt_chars'
