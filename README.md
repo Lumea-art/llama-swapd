@@ -112,6 +112,11 @@ sudo tools/tune_memory.sh report       # THP/zram/PSI state + recommendations
 
 # Week 2 — restore vs cold re-prefill on a live server
 tools/bench.sh
+
+# Week 2 — control matrix: the same protocol re-run per KV-precision arm
+# (none / q8_0 / q4_0), so a swap number is never published without the
+# quantization control beside it
+MODEL=<model>.gguf tools/bench_matrix.sh
 ```
 
 Recorded numbers live in [docs/bench.md](docs/bench.md).

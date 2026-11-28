@@ -18,7 +18,7 @@ PARAS="${PARAS:-80}"
 FILE="${FILE:-bench-slot-${SLOT}.kv}"
 BASE="http://127.0.0.1:${PORT}"
 
-if ! curl -sf "${BASE}/health" >/dev/null; then
+if ! curl --noproxy '*' --max-time 2 -sf "${BASE}/health" >/dev/null; then
   echo "llama-server not reachable at ${BASE}" >&2
   exit 1
 fi
@@ -29,7 +29,7 @@ BODY="{\"prompt\": \"${PROMPT}\", \"n_predict\": ${N_PREDICT}, \"slot_id\": ${SL
 post() { # path json -> prints time_total seconds; dumps body on odd replies
   local path="$1" body="$2" out t
   out=$(mktemp)
-  t=$(curl -s -o "${out}" -w '%{time_total}' -X POST "${BASE}${path}" \
+  t=$(curl --noproxy '*' -s -o "${out}" -w '%{time_total}' -X POST "${BASE}${path}" \
         -H 'Content-Type: application/json' -d "${body}")
   if ! grep -q '"success"\|"text"\|content' "${out}"; then
     echo "WARN: unexpected response from ${path}:" >&2

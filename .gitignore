@@ -2,3 +2,4 @@
 *.kv
 *.kvswap
 /tmp
+docs/bench-matrix.csv
