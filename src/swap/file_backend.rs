@@ -112,7 +112,7 @@ mod tests {
         let be = FileBackend::new(&dir).unwrap();
         let data = vec![7u8; 4096];
         be.put(1, &data).unwrap();
-        be.put(2, b"hello");
+        be.put(2, b"hello").unwrap();
         assert_eq!(be.len(), 2);
         assert_eq!(be.used(), 4096 + 5);
 
