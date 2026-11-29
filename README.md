@@ -2,7 +2,10 @@
 
 **An on-device KV-cache swap daemon for [llama.cpp](https://github.com/ggml-org/llama.cpp) on memory-constrained edge devices.**
 
-llama-swapd runs as a sidecar next to `llama-server`. It watches kernel memory-pressure signals (PSI), and when the device comes under pressure it *swaps out* the KV cache of cold conversations to compressed RAM (zram) or SSD. When the next request arrives, it restores the saved state instead of letting the server re-prefill the whole prompt from scratch.
+llama-swapd runs as a sidecar next to `llama-server`. It watches kernel memory-pressure signals (PSI), and when the device comes under pressure it *swaps out* the KV cache of cold conversations to zram or SSD. The zram
+tier is **placement, not compression**: measured on a real KV dump, lz4 saves
+only 2.4% and zstd ~10% ([docs/bench.md](docs/bench.md) §4), so do not count on
+shrinkage from the storage tier. When the next request arrives, it restores the saved state instead of letting the server re-prefill the whole prompt from scratch.
 
 > **Status: work in progress (v0.1.0).** The MVP is slot-granularity: it uses llama-server's public slot save/restore API and touches no llama.cpp code and no kernel code. See [docs/DESIGN.md](docs/DESIGN.md) for the full design and the V2 (block-granularity) plan.
 
@@ -57,7 +60,7 @@ Why a sidecar, and not a llama.cpp feature?
                 │  └──────┬────────┘                                   │ files    │
                 │         │ PSI (/proc/pressure/memory)                ▼          │
                 │         └─────────────────────────────────────▶ ┌──────────────┐
-                │                                                 │ zram (lz4)   │
+                │                                                 │ zram / SSD   │
                 │                                                 │ or SSD dir   │
                 │                                                 └──────────────┘
                 └────────────────────────────────────────────────────────────────┘
