@@ -152,6 +152,7 @@ Every field is optional and defaults are built in; see
 
 ## Design & related work
 
+- [CHANGELOG.md](CHANGELOG.md) — what changed in each release.
 - [docs/DESIGN.md](docs/DESIGN.md) — architecture, kernel-interface choices, memory-semantics notes, risks, V2 plan.
 - **[mzCache](docs/PAPER_NOTES.md)** — Yu, Kim, Park & Lee, *mzCache: On-Device LLM Memory Management under Multitasking*, MobiCom 2026 ([arXiv:2609.01338](https://arxiv.org/abs/2609.01338), [DOI](https://doi.org/10.1145/3795866.3844495)). The research this project is the policy-side engineering response to; notes and caveats in [docs/PAPER_NOTES.md](docs/PAPER_NOTES.md).
 - **LMCache** — KV offload/sharing for the vLLM ecosystem; a different (multi-node, vLLM-side) niche.
