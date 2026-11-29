@@ -103,7 +103,17 @@ impl Evictor {
             let Some(id) = candidate else {
                 break;
             };
-            let filename = format!("slot-{id}.kv");
+            // The file is named after the conversation, not just the slot, so
+            // a restore can prove it belongs to the requester. A slot whose
+            // conversation we never saw (a client talking to llama-server
+            // directly) cannot be named, and restoring it later would be a
+            // guess - so it is not evicted.
+            let identity = self.tracker.lock().unwrap().bound_identity(id);
+            let Some(identity) = identity else {
+                debug!(slot = id, "skipping eviction: slot has no known conversation identity");
+                break;
+            };
+            let filename = crate::ipc::identity::swap_filename(id, Some(identity));
             let t0 = Instant::now();
 
             self.client.save_slot(id, &filename).await?;
@@ -123,7 +133,10 @@ impl Evictor {
                 }
             }
 
-            self.tracker.lock().unwrap().mark_swapped(id, &filename);
+            self.tracker
+                .lock()
+                .unwrap()
+                .mark_swapped(id, Some(identity), &filename);
             self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             info!(
                 slot = id,

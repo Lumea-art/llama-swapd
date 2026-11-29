@@ -22,10 +22,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::daemon::Stats;
 use crate::error::Result;
+use crate::ipc::identity;
 use crate::ipc::llama_ipc::{LlamaClient, SlotTracker};
 
 /// Headers that must not be copied between client and upstream.
@@ -124,30 +125,87 @@ async fn proxy_all(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // 1. Restore whatever was swapped out; the request then hits warm KV.
-    // (Collect first: a MutexGuard borrowed inside the for-expression would
-    // live until the end of the loop and cross the awaits below.)
-    let swapped = st.tracker.lock().unwrap().swapped_ids();
-    for (id, filename) in swapped {
-        let t0 = Instant::now();
-        match st.client.restore_slot(id, &filename).await {
-            Ok(()) => {
-                st.tracker.lock().unwrap().mark_restored(id);
-                let elapsed = t0.elapsed();
-                st.stats.record_restore(elapsed);
-                info!(
-                    slot = id,
-                    elapsed_ms = elapsed.as_millis() as u64,
-                    "restored slot before forward"
-                );
-            }
+    // 1. Pin the request to a slot and restore *that* conversation's KV.
+    //
+    // Restoring every swapped slot (the old behaviour) is correct but makes
+    // each request pay for every other conversation, and it cannot tell whose
+    // file is whose - a slot id is a worker slot, not a conversation. The
+    // identity is a hash of the prompt prefix, so the file can be matched to
+    // the requester.
+    let mut forward_body = body.clone();
+    let mut pinned = false;
+    let identity = identity::identity_of(&body);
+
+    if let Some(ident) = identity {
+        let chosen = match st.client.slots().await {
+            Ok(slots) => st.tracker.lock().unwrap().choose_slot(&slots, ident),
             Err(e) => {
-                st.stats.restore_failed.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    slot = id,
-                    error = %e,
-                    "restore failed; llama-server will re-prefill from scratch"
-                );
+                debug!(error = %e, "slots lookup failed; leaving slot choice to llama-server");
+                None
+            }
+        };
+
+        if let Some(slot) = chosen {
+            // Only this conversation's file, and only if one exists.
+            let swapped = st.tracker.lock().unwrap().swapped_for(ident);
+            if let Some((from_slot, filename)) = swapped {
+                let t0 = Instant::now();
+                match st.client.restore_slot(slot, &filename).await {
+                    Ok(()) => {
+                        st.tracker.lock().unwrap().mark_restored(from_slot);
+                        let elapsed = t0.elapsed();
+                        st.stats.record_restore(elapsed);
+                        info!(
+                            slot,
+                            from_slot,
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            "restored this conversation's slot before forward"
+                        );
+                    }
+                    Err(e) => {
+                        st.stats.restore_failed.fetch_add(1, Ordering::Relaxed);
+                        warn!(
+                            slot,
+                            error = %e,
+                            "restore failed; llama-server will re-prefill from scratch"
+                        );
+                    }
+                }
+            }
+
+            if let Some(body) = inject_id_slot(&body, slot) {
+                forward_body = Bytes::from(body);
+            }
+            st.tracker.lock().unwrap().bind(slot, ident);
+            pinned = true;
+        }
+    }
+
+    // 2. Fallback: no identity (health checks, embeddings, a client that talks
+    // to llama-server directly) - restore everything swapped, as before.
+    if !pinned {
+        let swapped = st.tracker.lock().unwrap().swapped_ids();
+        for (id, filename) in swapped {
+            let t0 = Instant::now();
+            match st.client.restore_slot(id, &filename).await {
+                Ok(()) => {
+                    st.tracker.lock().unwrap().mark_restored(id);
+                    let elapsed = t0.elapsed();
+                    st.stats.record_restore(elapsed);
+                    info!(
+                        slot = id,
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "restored slot before forward (no identity)"
+                    );
+                }
+                Err(e) => {
+                    st.stats.restore_failed.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        slot = id,
+                        error = %e,
+                        "restore failed; llama-server will re-prefill from scratch"
+                    );
+                }
             }
         }
     }
@@ -167,7 +225,7 @@ async fn proxy_all(
         out = out.header(name.clone(), value.clone());
     }
 
-    let upstream = match out.body(body).send().await {
+    let upstream = match out.body(forward_body).send().await {
         Ok(resp) => resp,
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response(),
     };
@@ -191,5 +249,44 @@ async fn proxy_all(
             format!("response build: {e}"),
         )
             .into_response(),
+    }
+}
+
+/// Pin the request to `slot`. llama-server honours `id_slot` on `/completion`
+/// and `/v1/chat/completions`, which is what lets the daemon restore exactly
+/// one conversation instead of all of them. Returns `None` for bodies that are
+/// not JSON objects, so the caller keeps the original bytes untouched.
+fn inject_id_slot(body: &[u8], slot: u32) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value
+        .as_object_mut()?
+        .insert("id_slot".to_owned(), serde_json::json!(slot));
+    serde_json::to_vec(&value).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inject_id_slot;
+
+    #[test]
+    fn pins_the_request_to_one_slot_and_keeps_the_rest() {
+        let out = inject_id_slot(br#"{"prompt":"hi","n_predict":4}"#, 2).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["id_slot"], 2);
+        assert_eq!(v["n_predict"], 4);
+        assert_eq!(v["prompt"], "hi");
+    }
+
+    #[test]
+    fn overwrites_a_client_supplied_slot() {
+        let out = inject_id_slot(br#"{"prompt":"hi","id_slot":9}"#, 1).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["id_slot"], 1);
+    }
+
+    #[test]
+    fn leaves_non_json_bodies_alone() {
+        assert!(inject_id_slot(b"not json", 0).is_none());
+        assert!(inject_id_slot(b"[1,2,3]", 0).is_none());
     }
 }

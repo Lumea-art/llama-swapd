@@ -192,11 +192,18 @@ pub struct SlotTracker {
     processing: HashSet<u32>,
     last_idle: HashMap<u32, Instant>,
     swapped: HashMap<u32, SlotSwap>,
+    /// Which conversation each slot is currently serving. `/slots` cannot
+    /// report this, so the proxy records it when it pins `id_slot`.
+    bound: HashMap<u32, u64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SlotSwap {
     pub filename: String,
+    /// Conversation the file belongs to. `None` means the slot was evicted
+    /// while serving a client that bypassed the proxy, so the file cannot be
+    /// proven to match anyone and is only restored slot-to-slot.
+    pub identity: Option<u64>,
     pub swapped_at: Instant,
 }
 
@@ -228,15 +235,80 @@ impl SlotTracker {
             .map(|s| s.id)
     }
 
-    pub fn mark_swapped(&mut self, id: u32, filename: &str) {
+    pub fn mark_swapped(&mut self, id: u32, identity: Option<u64>, filename: &str) {
         self.swapped.insert(
             id,
             SlotSwap {
                 filename: filename.to_owned(),
+                identity,
                 swapped_at: Instant::now(),
             },
         );
         self.last_idle.remove(&id);
+        // The slot no longer holds that conversation's KV in memory.
+        self.bound.remove(&id);
+    }
+
+    /// Record that `slot` is now serving `identity`, dropping whatever it was
+    /// serving before. A swapped file for the previous occupant is kept: it
+    /// stays valid and is looked up by identity, not by slot.
+    pub fn bind(&mut self, slot: u32, identity: u64) {
+        self.bound.retain(|_, v| *v != identity);
+        self.bound.insert(slot, identity);
+    }
+
+    pub fn bound_identity(&self, slot: u32) -> Option<u64> {
+        self.bound.get(&slot).copied()
+    }
+
+    /// The swapped file that belongs to `identity`, wherever it was saved from.
+    pub fn swapped_for(&self, identity: u64) -> Option<(u32, String)> {
+        self.swapped
+            .iter()
+            .find(|(_, s)| s.identity == Some(identity))
+            .map(|(slot, s)| (*slot, s.filename.clone()))
+    }
+
+    /// Pick the slot this conversation should use.
+    ///
+    /// 1. the slot it is already bound to, if that slot is still idle;
+    /// 2. any idle slot that is not bound to a *different* conversation;
+    /// 3. otherwise the coldest idle slot, whose binding is then replaced.
+    ///
+    /// Returns `None` when every slot is busy, in which case the proxy leaves
+    /// the choice to llama-server rather than fighting the scheduler.
+    pub fn choose_slot(&self, slots: &[SlotInfo], identity: u64) -> Option<u32> {
+        if let Some((slot, _)) = self.bound.iter().find(|(_, v)| **v == identity) {
+            let slot = *slot;
+            if slots.iter().any(|s| s.id == slot && !s.is_processing) {
+                return Some(slot);
+            }
+        }
+
+        let mut free: Vec<u32> = slots
+            .iter()
+            .filter(|s| !s.is_processing)
+            .filter(|s| match self.bound.get(&s.id) {
+                Some(other) => *other == identity,
+                None => true,
+            })
+            .map(|s| s.id)
+            .collect();
+        free.sort_unstable();
+        if let Some(id) = free.first() {
+            return Some(*id);
+        }
+
+        slots
+            .iter()
+            .filter(|s| !s.is_processing)
+            .max_by_key(|s| {
+                self.last_idle
+                    .get(&s.id)
+                    .map(|t| t.elapsed())
+                    .unwrap_or(Duration::MAX)
+            })
+            .map(|s| s.id)
     }
 
     pub fn mark_restored(&mut self, id: u32) -> Option<SlotSwap> {
@@ -293,11 +365,69 @@ mod tests {
         assert_eq!(t.coldest_idle(&[slot(0, false)]), Some(0));
     }
 
+
+    #[test]
+    fn identity_pins_the_same_slot() {
+        let mut t = SlotTracker::default();
+        let slots = [slot(0, false), slot(1, false)];
+        t.observe(&slots);
+        let first = t.choose_slot(&slots, 42).unwrap();
+        t.bind(first, 42);
+        assert_eq!(t.choose_slot(&slots, 42), Some(first));
+    }
+
+    #[test]
+    fn a_second_conversation_gets_a_different_slot() {
+        let mut t = SlotTracker::default();
+        let slots = [slot(0, false), slot(1, false)];
+        t.observe(&slots);
+        let a = t.choose_slot(&slots, 1).unwrap();
+        t.bind(a, 1);
+        let b = t.choose_slot(&slots, 2).unwrap();
+        assert_ne!(a, b, "two conversations must not share a slot");
+    }
+
+    #[test]
+    fn no_slot_is_chosen_when_every_slot_is_busy() {
+        let t = SlotTracker::default();
+        let slots = [slot(0, true), slot(1, true)];
+        assert_eq!(t.choose_slot(&slots, 7), None);
+    }
+
+    #[test]
+    fn a_swapped_file_is_found_by_identity_not_by_slot() {
+        let mut t = SlotTracker::default();
+        t.observe(&[slot(0, false)]);
+        t.bind(0, 99);
+        t.mark_swapped(0, Some(99), "slot-0-0000000000000063.kv");
+        // The slot id is no longer what identifies the file.
+        assert_eq!(
+            t.swapped_for(99),
+            Some((0, "slot-0-0000000000000063.kv".to_owned()))
+        );
+        assert_eq!(t.swapped_for(100), None);
+        // A restored slot is free again, but the binding was dropped on evict.
+        assert!(t.mark_restored(0).is_some());
+        assert_eq!(t.bound_identity(0), None);
+    }
+
+    #[test]
+    fn rebinding_a_slot_releases_the_old_conversation() {
+        let mut t = SlotTracker::default();
+        t.bind(0, 1);
+        t.bind(0, 2);
+        assert_eq!(t.bound_identity(0), Some(2));
+        let slots = [slot(0, false)];
+        // Conversation 1 no longer owns slot 0, so it must be given one by the
+        // normal free-slot rules rather than reporting the slot it lost.
+        assert_eq!(t.choose_slot(&slots, 1), Some(0));
+    }
+
     #[test]
     fn swapped_slots_are_excluded_until_restored() {
         let mut t = SlotTracker::default();
         t.observe(&[slot(0, false)]);
-        t.mark_swapped(0, "slot-0.kv");
+        t.mark_swapped(0, None, "slot-0.kv");
         assert_eq!(t.coldest_idle(&[slot(0, false)]), None);
         assert!(t.mark_restored(0).is_some());
         assert_eq!(t.coldest_idle(&[slot(0, false)]), Some(0));
