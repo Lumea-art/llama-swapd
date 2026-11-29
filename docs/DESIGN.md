@@ -210,8 +210,13 @@ Known limits, before this can be a default path:
    than trust the return code - which is what `shim_demo.sh` does.
 3. **The fault-in numbers above are a lower bound**: the test host's swap is a
    VHDX on an SSD, not eMMC.
-4. **Choosing which token ranges to age out is still policy**, and belongs in
-   the daemon. The shim deliberately only provides the mechanism.
+4. **Choosing which pages to age out is still policy**, and the pilot in
+   `bench.md` §6 shows it is not a detail: paging out the upper half of the KV
+   buffer cost ~10x more fault-in time (median +20 ms) than the lower half
+   (median +2 ms). Offsets do not map to layers or positions from outside the
+   engine, so the next step is tensor-level identification - interpose
+   `ggml_backend_alloc_ctx_tensors` to learn each tensor's name and offset -
+   rather than a heuristic over byte ranges.
 
 ## 7. Risks and mitigations
 

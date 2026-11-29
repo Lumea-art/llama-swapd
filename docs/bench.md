@@ -315,3 +315,28 @@ Caveats that matter before quoting this as an edge result:
 - This measures the *mechanism* (fault-in cost), not a policy. Which token
   ranges to age out, and the TTFT-vs-ratio trade-off under a real workload, is
   the remaining V2b work.
+
+### Which pages? (pilot)
+
+The shim can page out any byte range, but the KV buffer is one flat allocation:
+nothing outside ggml knows which offsets are which layer or which positions. To
+see whether that matters, half the buffer was paged out from two different
+starting offsets, three runs each, 48 MiB in both cases:
+
+| pages paged out | delta per run | median |
+|---|---|---|
+| lower half (offset 0) | -13, +2, +3 ms | **+2 ms** |
+| upper half (offset 48 MiB) | +40, +20, -2 ms | **+20 ms** |
+
+The spread is wide, but the medians differ by ~10x, and the same asymmetry
+showed up in the first single run (+3 ms vs +22 ms). So **the choice of pages is
+not free**: paging out the wrong half of the buffer costs an order of magnitude
+more than paging out the right half, on an otherwise identical request.
+
+What this does *not* establish is which pages are "right". The asymmetry is
+plausibly layer ordering - later layers are touched later in the forward pass,
+so their faults are less overlapped with compute - but the offset-to-layer
+mapping is not observable from outside the engine. That is the argument for the
+next step being **tensor-level identification** (interposing
+`ggml_backend_alloc_ctx_tensors`, which sees tensor names and offsets) rather
+than a cleverer heuristic over raw byte offsets.
