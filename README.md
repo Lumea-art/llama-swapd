@@ -37,7 +37,11 @@ On edge hardware (2–8 GB RAM — Jetson, Raspberry Pi, phones), a long context
 
 Our own first measurement (`docs/bench.md` §3b, x86 CPU-only, 0.5B model): returning to a
 cold conversation cost **8.2 s of re-prefill** versus **5.9 ms restore + 0.18 s** for the next
-request (24.7 ms for the restore when the page cache is cold). The same table also shows why KV quantization is not a substitute: q4_0 cut the KV
+request (24.7 ms for the restore when the page cache is cold). The advantage grows as the
+device gets weaker: on a single core the same swap turns 20.3 s of re-prefill into a 203 ms
+return (100x), against 80x on four cores, because restore is I/O-bound while prefill is not
+([docs/bench.md](docs/bench.md) §5). The same table also shows why KV quantization is not a
+substitute: q4_0 cut the KV
 file by 72% but made prefill 2.1× slower, so the two approaches trade different resources.
 
 Why a sidecar, and not a llama.cpp feature?

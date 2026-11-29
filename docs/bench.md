@@ -213,3 +213,57 @@ at 3.7 MiB/s, far too slow for an edge device). That matches the 0.2-9.3% range
 quoted in [PAPER_NOTES.md](PAPER_NOTES.md), so the design decision stands: the
 zram tier is **placement, not compression**, and the only real size lever is KV
 quantization.
+
+## 5. Simulated edge profile (not a device row)
+
+The device row at the end of §3 is still empty on purpose: nobody has run this
+on a Jetson or a Pi yet. What *can* be done without the hardware is to vary the
+two properties that make an edge device an edge device - few cores, slow
+storage - and see how the result moves. That is this section, and it is
+labelled as simulation everywhere it appears.
+
+What the simulation can and cannot stand in for:
+
+| edge property | simulated here? | how |
+|---|---|---|
+| 1-2 weak cores (prefill-bound) | yes | `-t 1` / `-t 2`, host otherwise idle-ish |
+| slow storage (eMMC/SD) | partly | measured cold-cache restore, then extrapolated by bandwidth |
+| 2-8 GB RAM, eviction pressure | no | needs cgroup `MemoryHigh`/`MemoryMax` plus working PSI; PSI accounting is dead on this host (§1) |
+| ARM IPC / instruction mix | no | x86 only |
+| unified memory + GPU overlap (Jetson) | no | out of MVP scope |
+| thermal throttling, Android LMK | no | real hardware only |
+
+Measured (Qwen2.5-0.5B Q4_K_M, 2001-token prompt, 23.5 MiB slot, cold page cache
+before every restore):
+
+| threads | re-prefill | cold restore | next request | swap path | speedup |
+|---|---|---|---|---|---|
+| 1 | 20.31 s | 13.9 ms | 189 ms | 203 ms | **100x** |
+| 2 | 11.53 s | 12.8 ms | 120 ms | 133 ms | 87x |
+| 4 | 7.24 s | 14.2 ms | 76 ms | 90 ms | 80x |
+| 8 | 9.08 s | 19.7 ms | 84 ms | 104 ms | 87x |
+
+Two things fall out of it:
+
+- **Prefill tracks the core count; restore does not.** Going from 4 threads to 1
+  multiplies re-prefill by 2.8x (7.2 s -> 20.3 s) and leaves restore where it
+  was (14.2 -> 13.9 ms), because restore is I/O-bound. So the weaker the device,
+  the *better* the swap looks: 80x on four cores, 100x on one. The 8-thread row
+  is slower than 4 on this shared host and should be read as noise, not scaling.
+- **Restore scales with slot size, not with CPU.** A second sizing point at
+  4001 tokens and a 47.0 MiB slot restores in 28.3 ms (2 threads), i.e. about
+  0.66 ms per MiB, which is a ~1.5 GB/s effective cold read on this disk.
+
+That last number is what lets us extrapolate to storage we do not have. A 23.5 MiB
+slot read at an eMMC's 100 MB/s costs ~235 ms, and at 300 MB/s ~78 ms; adding the
+189 ms next request gives 424 ms and 267 ms, so the one-thread speedup on an eMMC
+would be **~48x** and **~76x** respectively - still an order of magnitude above
+the paper's phone numbers.
+
+The crossover is worth stating because it is the honest limit of the design: with
+1 thread and a 20.31 s re-prefill, restore could take up to 20.1 s before the swap
+stops paying, which for a 23.5 MiB slot means a storage tier slower than **~1.2
+MB/s**. Every plausible edge storage is 50-250x faster than that. The risk in this
+design is not slow storage; it is the parts a simulation cannot see - ARM IPC,
+thermal throttling, and how the OS actually reclaims under pressure.
+
