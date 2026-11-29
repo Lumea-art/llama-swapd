@@ -11,6 +11,7 @@
 //! ```
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -75,6 +76,8 @@ struct Evictor {
     min_interval: Duration,
     sample_threshold: f64,
     last_evict: Mutex<Instant>,
+    /// `llama-server --slot-save-path`; enables verify+rename commits.
+    slot_dir: Option<PathBuf>,
 }
 
 impl Evictor {
@@ -110,13 +113,36 @@ impl Evictor {
             // guess - so it is not evicted.
             let identity = self.tracker.lock().unwrap().bound_identity(id);
             let Some(identity) = identity else {
-                debug!(slot = id, "skipping eviction: slot has no known conversation identity");
+                debug!(
+                    slot = id,
+                    "skipping eviction: slot has no known conversation identity"
+                );
                 break;
             };
             let filename = crate::ipc::identity::swap_filename(id, Some(identity));
             let t0 = Instant::now();
 
-            self.client.save_slot(id, &filename).await?;
+            // Stage, verify and rename before anything is erased: a save that
+            // was cut short must not be restorable later.
+            match &self.slot_dir {
+                Some(dir) => {
+                    let staging = format!("{filename}.tmp");
+                    let outcome = self.client.save_slot(id, &staging).await?;
+                    if let Err(e) = crate::swap::commit::commit_saved_slot(
+                        dir,
+                        &staging,
+                        &filename,
+                        outcome.n_written,
+                    ) {
+                        crate::swap::commit::discard_staging(dir, &staging);
+                        warn!(slot = id, error = %e, "save rejected; slot stays resident");
+                        break;
+                    }
+                }
+                None => {
+                    self.client.save_slot(id, &filename).await?;
+                }
+            }
             if self.erase_after_save {
                 match self.client.erase_slot(id).await {
                     Ok(()) => {}
@@ -207,7 +233,14 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
         min_interval: Duration::from_millis(cfg.swap.min_evict_interval_ms),
         sample_threshold: cfg.psi.sample_threshold_avg10,
         last_evict: Mutex::new(Instant::now() - Duration::from_secs(60)),
+        slot_dir: cfg.llama.slot_dir.clone(),
     });
+    if cfg.llama.slot_dir.is_none() {
+        warn!(
+            "llama.slot_dir is unset: slot saves cannot be verified or committed atomically; \
+             set it to the value of llama-server --slot-save-path"
+        );
+    }
     {
         let evictor = Arc::clone(&evictor);
         let stats = Arc::clone(&stats);

@@ -163,16 +163,48 @@ different algorithms (`zramctl -f`); keep one per tier if you profile.
 
 ## 6. V2: block granularity via an injected shim
 
-The design keeps the daemon sidecar-shaped while getting real addresses:
+**Status: prototype implemented** (`kvshim/`, `tools/shim_demo.sh`).
 
-- A small **C shim** loaded into llama-server via `LD_PRELOAD`:
-  - Allocates KV regions through an interposed allocator (or wraps llama.cpp's KV allocation sites via a narrow C ABI hook we contribute upstream).
-  - Registers block metadata (`addr`, `size`, `seq_id`, `pos_range`) with kvswapd over a **UDS control channel**.
-  - Executes `madvise(MADV_DONTNEED)` / `mlock` **inside** the llama-server process on kvswapd's behalf — the only process allowed to touch those pages.
-- Restore path with real fault-in: the shim stages evicted blocks into a **file-backed** `MAP_SHARED` mapping; `MADV_WILLNEED` + access then faults pages back from the (zram-backed) file without an explicit copy loop, and UMA GPUs can touch the same pages directly.
-- `seq_rm`/inactive-window coordination with the engine prevents racing the GPU mid-read: never advise pages inside the active attention window.
+A sidecar cannot `madvise` another process's pages. Loaded with `LD_PRELOAD`,
+the shim runs *inside* llama-server, where the call is legal, and hands the
+daemon a handle on the KV allocation:
 
-Stability strategy for llama.cpp layout drift: the shim depends only on stable, public concepts (`pos`, `seq_id` from `llama_kv_cells.h`) and a small C ABI hook — never on internal struct layouts.
+- The interception point is `posix_memalign`, not a ggml symbol. Checked on
+  llama.cpp `b12844`: `ggml_backend_buffer_type_alloc_buffer` no longer exists,
+  the exported names are `ggml_backend_buft_alloc_buffer`,
+  `ggml_backend_alloc_buffer`, `ggml_backend_alloc_ctx_tensors` and
+  `ggml_aligned_malloc`, and `libggml-base.so` imports `posix_memalign` -
+  which is what `ggml_aligned_malloc` calls. The POSIX signature is stable, so
+  interposing it survives ggml renaming its own wrappers.
+- Every aligned allocation >= 4 MiB is recorded; the list is served on a Unix
+  socket (`KVSHIM_SOCK`), and `pageout <index> <offset> <len>` calls
+  `madvise(MADV_PAGEOUT)` on that byte range.
+- The kernel then owns the rest: pages move to swap/zram, and the engine's next
+  read faults them back transparently. There is no custom pager, and no code
+  change in llama.cpp.
+
+Measured on llama.cpp `b12844` + Qwen2.5-0.5B Q4_K_M, 8192 ctx (`shim_demo.sh`):
+
+```
+tracked allocation 1: 96.0 MiB      <- the KV cache
+pageout 32 MiB -> ok paged_out 32772
+before: rss=708 MiB swap=0 MiB
+after : rss=676 MiB swap=32 MiB     <- pages really moved
+completion after pageout: HTTP 200  <- engine faults them back, unaware
+```
+
+Known limits, all of which need measuring before this is a default path:
+
+1. **`MADV_PAGEOUT` splits transparent huge pages.** Mixing it with the THP
+   result in `bench.md` §2 (2.5x faster restore with 2 MiB pages) has to be
+   measured, not assumed - the two optimisations may cancel.
+2. **It needs configured swap.** Many edge boards ship without it; the zram
+   device from `setup_zram.sh` should be made a swap device first.
+3. **`MADV_PAGEOUT` is best-effort**: it can return `EAGAIN` for referenced or
+   unevictable pages. Callers must verify with `smaps_rollup`/`mincore` rather
+   than trust the return code - which is what `shim_demo.sh` does.
+4. **Choosing which token ranges to age out is still policy**, and belongs in
+   the daemon. The shim deliberately only provides the mechanism.
 
 ## 7. Risks and mitigations
 
@@ -201,7 +233,8 @@ Harnesses ship with the code (`docs/bench.md` records results):
 | Week 2 | llama-server HTTP integration + `bench.sh` | restore-vs-reprefill factor measured on a real model |
 | Week 3 | Block manager + backends + `bench-dummy` | round-trip verified, page drops verified |
 | Week 4 | End-to-end: pressure → evict → proxy restore | Jetson Orin, 7B model, 4 GB free, 32K context |
-| V2 | Shim (block granularity), batched restore, compression tuning | match mzCache's 2.1–5.5× TTFT band |
+| V2a | Shim prototype: `LD_PRELOAD` + `MADV_PAGEOUT` (`kvshim/`, `tools/shim_demo.sh`) | pages really move to swap; engine keeps serving (**done**) |
+| V2b | Policy: which ranges to age out, TTFT-vs-eviction-ratio curve, THP interaction | match mzCache's 2.1–5.5× TTFT band |
 
 ## 10. References
 

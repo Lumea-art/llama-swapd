@@ -1,3 +1,7 @@
+[workspace]
+members = ["kvshim"]
+resolver = "2"
+
 [package]
 name = "llama-swapd"
 version = "0.1.0"

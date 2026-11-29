@@ -18,11 +18,11 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
       # End-to-end smoke test of the swap round-trip path (no model needed).
       - run: cargo run -- bench-dummy --size-mb 16 --block-mb 2 --backend file --rounds 1
-      - run: cargo build --release
+      - run: cargo build --workspace --release
       # The benchmark harnesses are shell; check they parse and that the matrix
       # expands the right llama-server arms without launching a model.
       - name: Benchmark harness plan

@@ -43,7 +43,10 @@ pub fn canonical_text(body: &[u8]) -> Option<String> {
         let mut out = String::new();
         for message in messages {
             let role = message.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            let content = message.get("content").and_then(|c| c.as_str()).unwrap_or("");
+            let content = message
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
             out.push_str(role);
             out.push('\u{1}');
             out.push_str(content);
@@ -123,7 +126,10 @@ mod tests {
     fn only_the_prefix_takes_part() {
         let long_a = format!("{{\"prompt\":\"{}AAAA\"}}", "x".repeat(PREFIX_BYTES));
         let long_b = format!("{{\"prompt\":\"{}BBBB\"}}", "x".repeat(PREFIX_BYTES));
-        assert_eq!(identity_of(long_a.as_bytes()), identity_of(long_b.as_bytes()));
+        assert_eq!(
+            identity_of(long_a.as_bytes()),
+            identity_of(long_b.as_bytes())
+        );
     }
 
     #[test]

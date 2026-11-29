@@ -1,0 +1,12 @@
+[package]
+name = "kvshim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "LD_PRELOAD shim that lets llama-swapd page out a llama.cpp KV cache with MADV_PAGEOUT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"

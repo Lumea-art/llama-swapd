@@ -110,7 +110,12 @@ impl LlamaClient {
             n_written: value
                 .get("n_written")
                 .and_then(|v| v.as_u64())
-                .or_else(|| value.get("n_written").and_then(|v| v.as_i64()).map(|v| v.max(0) as u64))
+                .or_else(|| {
+                    value
+                        .get("n_written")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v.max(0) as u64)
+                })
                 .unwrap_or(0),
         })
     }
@@ -152,14 +157,10 @@ impl LlamaClient {
         let value: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         if let Some(err) = value.get("error").and_then(|e| e.as_str()) {
-            return Err(Error::Ipc(format!(
-                "slot {id} {action} failed: {err}"
-            )));
+            return Err(Error::Ipc(format!("slot {id} {action} failed: {err}")));
         }
         if value.get("success").and_then(|s| s.as_bool()) == Some(false) {
-            return Err(Error::Ipc(format!(
-                "slot {id} {action} failed: {text}"
-            )));
+            return Err(Error::Ipc(format!("slot {id} {action} failed: {text}")));
         }
         debug!(slot = id, action, "slot action ok");
         Ok(value)
@@ -365,7 +366,6 @@ mod tests {
         assert_eq!(t.coldest_idle(&[slot(0, false)]), Some(0));
     }
 
-
     #[test]
     fn identity_pins_the_same_slot() {
         let mut t = SlotTracker::default();
@@ -477,7 +477,13 @@ mod ipc_tests {
             .save_slot(0, "q.kv")
             .await
             .expect("a 200 reply without 'success' is still a success");
-        assert_eq!(out, SaveOutcome { n_saved: 14, n_written: 172884 });
+        assert_eq!(
+            out,
+            SaveOutcome {
+                n_saved: 14,
+                n_written: 172884
+            }
+        );
     }
 
     #[tokio::test]
@@ -518,6 +524,9 @@ mod ipc_tests {
     #[tokio::test]
     async fn http_500_is_an_error() {
         let base = mock(500, serde_json::json!({ "id_slot": 0 })).await;
-        assert!(LlamaClient::for_base(base).restore_slot(0, "a.kv").await.is_err());
+        assert!(LlamaClient::for_base(base)
+            .restore_slot(0, "a.kv")
+            .await
+            .is_err());
     }
 }

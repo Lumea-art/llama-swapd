@@ -154,7 +154,16 @@ Every field is optional and defaults are built in; see
 - [x] Generational-LRU block manager, file/zram backends, madvise executor (`bench-dummy`)
 - [x] Memory-tuning playbook: THP policy, zram algorithm switching, madvise matrix (`tools/tune_memory.sh`, `bench-dummy --thp`, DESIGN.md §5.7)
 - [ ] End-to-end validation: Jetson Orin + 7B model, 4 GB free, 32K context
-- [ ] V2: block-granularity eviction via LD_PRELOAD shim ([DESIGN.md §6](docs/DESIGN.md))
+- [x] Conversation identity + slot affinity: swap files are keyed by prompt
+      identity, and a request restores only its own slot instead of every
+      swapped slot (`src/ipc/identity.rs`)
+- [x] Verified slot commits: stage as `.tmp`, check `n_written` against the
+      file, `fsync`, `rename`, then erase (`src/swap/commit.rs`)
+- [x] V2a prototype: `LD_PRELOAD` shim that pages the KV cache out with
+      `madvise(MADV_PAGEOUT)` ([DESIGN.md §6](docs/DESIGN.md),
+      `tools/shim_demo.sh`)
+- [ ] V2b: policy for which token ranges to age out, and the TTFT-vs-
+      eviction-ratio curve
 - [ ] V2: batched restore, lz4/zstd compression self-tuning
 
 ## Design & related work

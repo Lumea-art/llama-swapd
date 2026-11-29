@@ -138,6 +138,12 @@ pub struct LlamaConfig {
     /// How often to poll /slots to track idleness (LRU basis).
     pub slots_poll_ms: u64,
     pub connect_timeout_secs: u64,
+    /// The directory passed to `llama-server --slot-save-path`. When set, a
+    /// save is staged as `<name>.tmp`, checked against `n_written`, fsynced and
+    /// renamed into place before the resident KV is erased. When unset the
+    /// daemon cannot verify or atomically commit the server's file, so it
+    /// saves in place (the pre-0.2 behaviour).
+    pub slot_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for LlamaConfig {
@@ -148,6 +154,7 @@ impl Default for LlamaConfig {
             startup_timeout_secs: 60,
             slots_poll_ms: 2_000,
             connect_timeout_secs: 5,
+            slot_dir: None,
         }
     }
 }
