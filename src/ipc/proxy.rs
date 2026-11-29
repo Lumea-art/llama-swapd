@@ -50,6 +50,22 @@ pub struct ProxyState {
     pub client: LlamaClient,
     pub tracker: Arc<Mutex<SlotTracker>>,
     pub stats: Arc<Stats>,
+    /// One lock per conversation: the second request for a conversation that is
+    /// already being restored waits for that restore instead of issuing its
+    /// own. Without it two concurrent requests both see the slot swapped and
+    /// both call `action=restore`, wasting I/O and racing the engine.
+    pub restore_locks: Mutex<std::collections::HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl ProxyState {
+    fn restore_lock(&self, identity: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.restore_locks.lock().unwrap();
+        Arc::clone(
+            locks
+                .entry(identity)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
 }
 
 pub async fn serve(listen: SocketAddr, state: ProxyState) -> Result<()> {
@@ -78,9 +94,15 @@ async fn status_handler(State(st): State<Arc<ProxyState>>) -> Json<serde_json::V
             })
         })
         .collect();
+    let bindings: Vec<serde_json::Value> = tracker
+        .bindings()
+        .iter()
+        .map(|(slot, identity)| json!({ "slot": slot, "identity": format!("{identity:016x}") }))
+        .collect();
     Json(json!({
         "upstream": st.upstream,
         "swapped": swapped,
+        "bindings": bindings,
         "stats": st.stats.snapshot(),
     }))
 }
@@ -146,6 +168,12 @@ async fn proxy_all(
         };
 
         if let Some(slot) = chosen {
+            // Single-flight: the first request for this conversation performs
+            // the restore, any concurrent one waits and then finds nothing to
+            // do (the swapped record is gone).
+            let lock = st.restore_lock(ident);
+            let _guard = lock.lock().await;
+
             // Only this conversation's file, and only if one exists.
             let swapped = st.tracker.lock().unwrap().swapped_for(ident);
             if let Some((from_slot, filename)) = swapped {

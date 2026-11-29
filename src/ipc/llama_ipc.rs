@@ -262,6 +262,11 @@ impl SlotTracker {
         self.bound.get(&slot).copied()
     }
 
+    /// Every slot currently pinned to a conversation.
+    pub fn bindings(&self) -> &HashMap<u32, u64> {
+        &self.bound
+    }
+
     /// The swapped file that belongs to `identity`, wherever it was saved from.
     pub fn swapped_for(&self, identity: u64) -> Option<(u32, String)> {
         self.swapped

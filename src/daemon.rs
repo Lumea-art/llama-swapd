@@ -269,6 +269,7 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
             client: client.clone(),
             tracker: Arc::clone(&tracker),
             stats: Arc::clone(&stats),
+            restore_locks: Mutex::new(std::collections::HashMap::new()),
         };
         tokio::spawn(async move {
             if let Err(e) = proxy::serve(listen, state).await {
