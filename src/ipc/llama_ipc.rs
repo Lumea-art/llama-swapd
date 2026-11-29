@@ -31,6 +31,11 @@ impl LlamaClient {
             // streams: never apply a total request timeout, and never follow
             // redirects ourselves — forward them untouched.
             .redirect(reqwest::redirect::Policy::none())
+            // llama-server is always on loopback. Without this, an http_proxy
+            // in the environment (common on developer laptops) sends the
+            // /slots calls to the proxy, which answers 502 and makes every
+            // save/erase/restore look like a server failure.
+            .no_proxy()
             .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs.max(1)))
             .build()?;
         Ok(Self {
@@ -41,6 +46,15 @@ impl LlamaClient {
 
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// Point a client at a local base URL (tests).
+    #[cfg(test)]
+    pub fn for_base(base: impl Into<String>) -> Self {
+        Self {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base: base.into(),
+        }
     }
 
     pub fn http(&self) -> &reqwest::Client {
@@ -83,38 +97,80 @@ impl LlamaClient {
         Ok(resp.json().await?)
     }
 
-    pub async fn save_slot(&self, id: u32, filename: &str) -> Result<()> {
-        self.slot_action(id, "save", json!({ "filename": filename }))
-            .await
+    /// Save a slot's KV to `filename` (relative to the server's
+    /// `--slot-save-path`). Returns the byte count the server says it wrote,
+    /// which the caller re-checks against the file on disk before it is
+    /// committed (a torn save is otherwise indistinguishable from a good one).
+    pub async fn save_slot(&self, id: u32, filename: &str) -> Result<SaveOutcome> {
+        let value = self
+            .slot_action(id, "save", json!({ "filename": filename }))
+            .await?;
+        Ok(SaveOutcome {
+            n_saved: value.get("n_saved").and_then(|v| v.as_u64()).unwrap_or(0),
+            n_written: value
+                .get("n_written")
+                .and_then(|v| v.as_u64())
+                .or_else(|| value.get("n_written").and_then(|v| v.as_i64()).map(|v| v.max(0) as u64))
+                .unwrap_or(0),
+        })
     }
 
     pub async fn restore_slot(&self, id: u32, filename: &str) -> Result<()> {
         self.slot_action(id, "restore", json!({ "filename": filename }))
             .await
+            .map(|_| ())
     }
 
     pub async fn erase_slot(&self, id: u32) -> Result<()> {
-        self.slot_action(id, "erase", json!({})).await
+        self.slot_action(id, "erase", json!({})).await.map(|_| ())
     }
 
-    async fn slot_action(&self, id: u32, action: &str, body: serde_json::Value) -> Result<()> {
+    /// One `POST /slots/{id}?action=...`, with the response handling that real
+    /// llama.cpp requires.
+    ///
+    /// Older builds answered `{"success": true}` and the code used to require
+    /// that field, which made every save/erase/restore against a current build
+    /// fail: save now answers `{"id_slot":0,"n_saved":3,"n_written":37540,
+    /// "timings":{...}}` with no `success` key at all. The HTTP status is the
+    /// authority; an `error` field (some builds return it with 200) is a
+    /// failure, and `"success": false` is kept for compatibility.
+    async fn slot_action(
+        &self,
+        id: u32,
+        action: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let url = format!("{}/slots/{id}?action={action}", self.base);
         let resp = self.http.post(url).json(&body).send().await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            Error::Ipc(format!(
-                "slot {id} {action}: HTTP {status}, non-JSON response: {e}"
-            ))
-        })?;
-        if !status.is_success() || value.get("success").and_then(|s| s.as_bool()) != Some(true) {
+        if !status.is_success() {
             return Err(Error::Ipc(format!(
                 "slot {id} {action} failed: HTTP {status} {text}"
             )));
         }
+        let value: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+        if let Some(err) = value.get("error").and_then(|e| e.as_str()) {
+            return Err(Error::Ipc(format!(
+                "slot {id} {action} failed: {err}"
+            )));
+        }
+        if value.get("success").and_then(|s| s.as_bool()) == Some(false) {
+            return Err(Error::Ipc(format!(
+                "slot {id} {action} failed: {text}"
+            )));
+        }
         debug!(slot = id, action, "slot action ok");
-        Ok(())
+        Ok(value)
     }
+}
+
+/// What llama-server reported after a slot save.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SaveOutcome {
+    pub n_saved: u64,
+    pub n_written: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -245,5 +301,93 @@ mod tests {
         assert_eq!(t.coldest_idle(&[slot(0, false)]), None);
         assert!(t.mark_restored(0).is_some());
         assert_eq!(t.coldest_idle(&[slot(0, false)]), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    /// Reply to every /slots/:id with a fixed body, like a real llama-server.
+    async fn mock(status: u16, body: serde_json::Value) -> String {
+        use axum::routing::post;
+        use axum::Router;
+        let app = Router::new().route(
+            "/slots/:id",
+            post(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        axum::Json(body),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    // The exact shape llama.cpp b12844 returns: no "success" key anywhere.
+    #[tokio::test]
+    async fn save_parses_the_real_llamacpp_reply() {
+        let base = mock(
+            200,
+            serde_json::json!({
+                "id_slot": 0, "filename": "q.kv", "n_saved": 14,
+                "n_written": 172884, "timings": { "save_ms": 0.361 }
+            }),
+        )
+        .await;
+        let out = LlamaClient::for_base(base)
+            .save_slot(0, "q.kv")
+            .await
+            .expect("a 200 reply without 'success' is still a success");
+        assert_eq!(out, SaveOutcome { n_saved: 14, n_written: 172884 });
+    }
+
+    #[tokio::test]
+    async fn erase_and_restore_accept_the_real_shapes() {
+        let base = mock(200, serde_json::json!({ "id_slot": 0, "n_erased": 3 })).await;
+        LlamaClient::for_base(base)
+            .erase_slot(0)
+            .await
+            .expect("erase should accept the id_slot/n_erased shape");
+
+        let base = mock(
+            200,
+            serde_json::json!({ "id_slot": 0, "n_restored": 3, "n_read": 37540 }),
+        )
+        .await;
+        LlamaClient::for_base(base)
+            .restore_slot(0, "a.kv")
+            .await
+            .expect("restore should accept the id_slot/n_restored shape");
+    }
+
+    #[tokio::test]
+    async fn legacy_success_flag_still_works() {
+        let base = mock(200, serde_json::json!({ "success": true })).await;
+        LlamaClient::for_base(base)
+            .erase_slot(1)
+            .await
+            .expect("legacy success:true must keep working");
+    }
+
+    #[tokio::test]
+    async fn an_error_body_with_http_200_is_an_error() {
+        let base = mock(200, serde_json::json!({ "error": "no slot with this id" })).await;
+        let err = LlamaClient::for_base(base).erase_slot(7).await.unwrap_err();
+        assert!(format!("{err}").contains("no slot"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn http_500_is_an_error() {
+        let base = mock(500, serde_json::json!({ "id_slot": 0 })).await;
+        assert!(LlamaClient::for_base(base).restore_slot(0, "a.kv").await.is_err());
     }
 }
