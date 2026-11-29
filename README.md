@@ -32,6 +32,11 @@ citation, what the paper actually does, and what a sidecar cannot reproduce.
 
 On edge hardware (2–8 GB RAM — Jetson, Raspberry Pi, phones), a long context is often the difference between "runs" and "doesn't run", and a cold re-prefill of a multi-K-token prompt costs seconds of TTFT. Restoring a saved slot is an order of magnitude faster (community measurements: save ≈ 211 ms / restore ≈ 87 ms for a 4K-token slot vs ≈ 9.9 s cold re-prefill), and the mzCache paper reports **2.1–5.5× TTFT improvements** from the same idea on edge devices.
 
+Our own first measurement (`docs/bench.md` §3b, x86 CPU-only, 0.5B model): returning to a
+cold conversation cost **8.2 s of re-prefill** versus **5.9 ms restore + 0.18 s** for the next
+request. The same table also shows why KV quantization is not a substitute: q4_0 cut the KV
+file by 72% but made prefill 2.1× slower, so the two approaches trade different resources.
+
 Why a sidecar, and not a llama.cpp feature?
 
 - llama.cpp upstream declined auto-persisting slot state ([#17107](https://github.com/ggml-org/llama.cpp/issues/17107), closed as not planned) — deliberately leaving *mechanism vs policy* to the outside. A daemon is exactly that outside.

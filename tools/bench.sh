@@ -31,7 +31,7 @@ post() { # path json -> prints time_total seconds; dumps body on odd replies
   out=$(mktemp)
   t=$(curl --noproxy '*' -s -o "${out}" -w '%{time_total}' -X POST "${BASE}${path}" \
         -H 'Content-Type: application/json' -d "${body}")
-  if ! grep -q '"success"\|"text"\|content' "${out}"; then
+  if [ ! -s "${out}" ] || grep -q '"error"' "${out}"; then
     echo "WARN: unexpected response from ${path}:" >&2
     head -c 500 "${out}" >&2; echo >&2
   fi

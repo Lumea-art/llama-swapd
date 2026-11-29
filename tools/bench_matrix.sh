@@ -32,6 +32,10 @@
 #   SLOT_DIR        default: a fresh temp dir (point it at a zram mount to make
 #                   the storage tier the compressed one)
 #   QUANT_ARMS      default: "none q8_0 q4_0" (none = server defaults)
+#   EXTRA_SERVER_FLAGS  extra llama-server flags, e.g. "-t 2" to emulate a
+#                   weaker device without editing this script
+#   REPEATS         how many times to run the protocol per arm, median reported
+#                   (default 1; use 3+ on a machine that is not quiet)
 #   OUT             default: docs/bench-matrix.csv ("-" prints to stdout only)
 set -uo pipefail
 
@@ -51,6 +55,8 @@ PORT="${PORT:-18080}"
 PARAS="${PARAS:-80}"
 N_PREDICT="${N_PREDICT:-8}"
 QUANT_ARMS="${QUANT_ARMS:-none q8_0 q4_0}"
+EXTRA_SERVER_FLAGS="${EXTRA_SERVER_FLAGS:-}"
+REPEATS="${REPEATS:-1}"
 OUT="${OUT:-docs/bench-matrix.csv}"
 BASE="http://127.0.0.1:${PORT}"
 SLOT=0
@@ -93,7 +99,7 @@ start_server() { # kv_type
     return 0
   fi
   "${LLAMA_SERVER}" -m "${MODEL}" -c "${CTX}" -np 1 --port "${PORT}" \
-      --slot-save-path "${SLOT_DIR}" ${flags[@]+"${flags[@]}"} \
+      --slot-save-path "${SLOT_DIR}" ${flags[@]+"${flags[@]}"} ${EXTRA_SERVER_FLAGS} \
       >"${SLOT_DIR}/server-${kv}.log" 2>&1 &
   SERVER_PID=$!
   local i
@@ -123,7 +129,7 @@ post() { # path json -> time_total seconds on stdout
   out=$(mktemp)
   t=$(curl --noproxy '*' -s -o "${out}" -w '%{time_total}' -X POST "${BASE}${path}" \
         -H 'Content-Type: application/json' -d "${body}")
-  if ! grep -q '"success"\|"text"\|content' "${out}"; then
+  if [ ! -s "${out}" ] || grep -q '"error"' "${out}"; then
     echo "WARN: unexpected reply from ${path}" >&2
     head -c 300 "${out}" >&2; echo >&2
   fi
@@ -137,12 +143,20 @@ peak_rss_mb() { # pid -> VmHWM in MiB
   awk -v k="${kb:-0}" 'BEGIN { printf "%.0f", k/1024 }'
 }
 
-run_arm() { # kv_type -> csv row on stdout
+median_of() { # column-number file [printf-format] -> median of a numeric column
+  local col="$1" file="$2" fmt="${3:-%.6f}"
+  cut -d, -f"${col}" "${file}" | sort -n | awk -v fmt="${fmt}" '
+    { v[NR] = $1 }
+    END {
+      if (NR == 0) { print ""; exit }
+      if (NR % 2) printf fmt, v[(NR + 1) / 2]
+      else printf fmt, (v[NR / 2] + v[NR / 2 + 1]) / 2
+    }'
+}
+
+run_arm_once() { # kv_type -> csv row on stdout (server already running)
   local kv="$1" body t_prefill t_save t_reprefill t_restore t_warm kv_bytes kv_mb rss speedup
   body="{\"prompt\": \"${PROMPT}\", \"n_predict\": ${N_PREDICT}, \"slot_id\": ${SLOT}}"
-
-  start_server "${kv}" || return 1
-  sleep 1
 
   t_prefill=$(post "/completion" "${body}")
 
@@ -163,7 +177,25 @@ run_arm() { # kv_type -> csv row on stdout
   printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
     "${kv}" "${CTX}" "${#PROMPT}" "${t_prefill}" "${kv_mb}" "${t_save}" \
     "${t_reprefill}" "${t_restore}" "${t_warm}" "${speedup}" "${rss}"
+}
 
+run_arm() { # kv_type -> median csv row over REPEATS runs
+  local kv="$1" r rows
+  start_server "${kv}" || return 1
+  sleep 1
+  rows=$(mktemp)
+  for r in $(seq 1 "${REPEATS}"); do
+    # Every repeat must start from a cold slot, otherwise the prime request
+    # reuses the previous run's KV and "prefill" measures nothing.
+    post "/slots/${SLOT}?action=erase" "{}" >/dev/null
+    run_arm_once "${kv}" >> "${rows}"
+  done
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+    "${kv}" "${CTX}" "${#PROMPT}" \
+    "$(median_of 4 "${rows}")" "$(median_of 5 "${rows}" %.1f)" "$(median_of 6 "${rows}")" \
+    "$(median_of 7 "${rows}")" "$(median_of 8 "${rows}")" "$(median_of 9 "${rows}")" \
+    "$(median_of 10 "${rows}" %.2f)" "$(median_of 11 "${rows}" %.0f)"
+  rm -f "${rows}"
   stop_server
 }
 
