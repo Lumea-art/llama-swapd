@@ -83,6 +83,34 @@ pub fn discard_staging(dir: &Path, tmp_name: &str) {
     let _ = std::fs::remove_file(dir.join(tmp_name));
 }
 
+/// Remove staging files left behind by a daemon that died between the save and
+/// the rename.
+///
+/// A `.tmp` file is never a valid slot: readers only open final names, so these
+/// are pure garbage. They are removed unconditionally - a live save holds the
+/// staging name for milliseconds, and `run_slot_pipeline` re-stages after this
+/// runs. Returns how many were removed.
+pub fn gc_stale_staging(dir: &Path) -> Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_staging = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.ends_with(".kv.tmp"))
+            .unwrap_or(false);
+        if is_staging && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +166,60 @@ mod tests {
         let dir = tmpdir("missing");
         assert!(commit_saved_slot(&dir, "nope.kv.tmp", "nope.kv", 1).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every truncation of a real save must be rejected, and the previous good
+    /// copy must survive. This is the deterministic half of the torn-write
+    /// matrix: a killed save leaves exactly this shape (a prefix of the file).
+    #[test]
+    fn every_truncation_of_a_save_is_rejected() {
+        let dir = tmpdir("matrix");
+        let full: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("good.kv"), &full).unwrap();
+
+        for fraction in [0usize, 1, 10, 50, 99] {
+            let cut = full.len() * fraction / 100;
+            std::fs::write(dir.join("good.kv.tmp"), &full[..cut]).unwrap();
+
+            let err = commit_saved_slot(&dir, "good.kv.tmp", "good.kv", full.len() as u64)
+                .expect_err(&format!("a {fraction}% save must be rejected"));
+            assert!(
+                format!("{err}").contains("torn save") || format!("{err}").contains("empty"),
+                "{fraction}%: unexpected error {err}"
+            );
+            assert_eq!(
+                std::fs::read(dir.join("good.kv")).unwrap(),
+                full,
+                "{fraction}%: the last good copy must survive"
+            );
+        }
+
+        // The 100% case commits.
+        std::fs::write(dir.join("good.kv.tmp"), &full).unwrap();
+        commit_saved_slot(&dir, "good.kv.tmp", "good.kv", full.len() as u64).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_staging_files_from_a_dead_daemon_are_collected() {
+        let dir = tmpdir("gc");
+        std::fs::write(dir.join("slot-0-0000000000000001.kv"), b"good").unwrap();
+        std::fs::write(dir.join("slot-0-0000000000000002.kv.tmp"), b"orphan").unwrap();
+        std::fs::write(dir.join("slot-1-0000000000000003.kv.tmp"), b"orphan").unwrap();
+        std::fs::write(dir.join("not-a-slot.txt"), b"keep").unwrap();
+
+        let removed = gc_stale_staging(&dir).unwrap();
+
+        assert_eq!(removed, 2);
+        assert!(dir.join("slot-0-0000000000000001.kv").exists());
+        assert!(dir.join("not-a-slot.txt").exists(), "only *.kv.tmp is ours");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_on_a_missing_directory_is_not_an_error() {
+        let dir = std::env::temp_dir().join("kvswapd-definitely-not-here-12345");
+        assert_eq!(gc_stale_staging(&dir).unwrap(), 0);
     }
 
     #[test]

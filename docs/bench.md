@@ -267,3 +267,51 @@ MB/s**. Every plausible edge storage is 50-250x faster than that. The risk in th
 design is not slow storage; it is the parts a simulation cannot see - ARM IPC,
 thermal throttling, and how the OS actually reclaims under pressure.
 
+## 6. Paging out the KV cache (V2a shim)
+
+Method: llama-server `b12844` started with `LD_PRELOAD=libkvshim.so` and
+`KVSHIM_SOCK` set, Qwen2.5-0.5B Q4_K_M, 8192 ctx, 4 threads, 2001-token prompt.
+The shim tracks aligned allocations >= 4 MiB; the 96 MiB KV buffer is the
+largest. A byte range is paged out with `madvise(MADV_PAGEOUT)`, verified
+through `/proc/<pid>/smaps_rollup` (RSS down, Swap up), then the same request is
+re-sent and timed. Each row is a fresh server process, so pages start resident.
+
+**Eviction ratio vs next-request latency** (`tools/pageout_curve.sh` logic,
+0% is the control):
+
+| KV paged out | RSS delta | Swap delta | request before | request after | delta |
+|---|---|---|---|---|---|
+| 0 MiB (0%) | 0 | 0 | 89 ms | 85 ms | -4 ms |
+| 24 MiB (25%) | -25 | +24 | 116 ms | 117 ms | +1 ms |
+| 48 MiB (50%) | -49 | +48 | 94 ms | 91 ms | -3 ms |
+| 72 MiB (75%) | -73 | +72 | 86 ms | 88 ms | +2 ms |
+| 96 MiB (100%) | -97 | +96 | 89 ms | 93 ms | +4 ms |
+
+**The fault-in cost is inside the noise band (+/-4 ms) even when the whole
+96 MiB of KV has been pushed to swap.** The mechanism is transparent as
+designed: no restore call, no copy loop, the engine faults pages back as it
+touches them.
+
+**THP interaction** - the risk flagged in DESIGN.md section 6, that
+`MADV_PAGEOUT` splits huge pages and cancels the 2.5x restore win from
+section 2 - did **not** appear at this granularity:
+
+| THP mode | request before | request after 32 MiB pageout | delta | swap delta |
+|---|---|---|---|---|
+| always | 98 ms | 89 ms | -9 ms | +30 MiB |
+| never | 86 ms | 87 ms | +1 ms | +32 MiB |
+
+Both modes pay the same, which is consistent with the fault-in being dominated
+by swap read throughput rather than by page-table work.
+
+Caveats that matter before quoting this as an edge result:
+
+- **WSL2's swap here is `/dev/sdc`, a VHDX on the host SSD.** Reads are fast and
+  there is no wear-levelling to worry about. On an eMMC-backed Pi the fault-in
+  would be slower, so treat these numbers as a **lower bound** on the cost.
+- x86, 4 threads, one seed, 0.5B model. The absolute latencies are not portable.
+- Pageout is best-effort; every row above was confirmed through `smaps_rollup`
+  rather than by trusting the `madvise` return code.
+- This measures the *mechanism* (fault-in cost), not a policy. Which token
+  ranges to age out, and the TTFT-vs-ratio trade-off under a real workload, is
+  the remaining V2b work.

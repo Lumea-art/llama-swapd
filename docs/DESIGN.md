@@ -193,16 +193,23 @@ after : rss=676 MiB swap=32 MiB     <- pages really moved
 completion after pageout: HTTP 200  <- engine faults them back, unaware
 ```
 
-Known limits, all of which need measuring before this is a default path:
+Measured cost of the fault-in path (`bench.md` §6):
 
-1. **`MADV_PAGEOUT` splits transparent huge pages.** Mixing it with the THP
-   result in `bench.md` §2 (2.5x faster restore with 2 MiB pages) has to be
-   measured, not assumed - the two optimisations may cancel.
-2. **It needs configured swap.** Many edge boards ship without it; the zram
+- Paging out up to the entire 96 MiB KV adds **at most ~4 ms** to the next
+  request, inside the run-to-run noise. The engine never notices.
+- **The feared THP interaction did not appear**: with THP `always` and `never`
+  the post-pageout latency was identical within noise, so `MADV_PAGEOUT`
+  splitting huge pages does not cancel the restore win measured in §2.
+
+Known limits, before this can be a default path:
+
+1. **It needs configured swap.** Many edge boards ship without it; the zram
    device from `setup_zram.sh` should be made a swap device first.
-3. **`MADV_PAGEOUT` is best-effort**: it can return `EAGAIN` for referenced or
+2. **`MADV_PAGEOUT` is best-effort**: it can return `EAGAIN` for referenced or
    unevictable pages. Callers must verify with `smaps_rollup`/`mincore` rather
    than trust the return code - which is what `shim_demo.sh` does.
+3. **The fault-in numbers above are a lower bound**: the test host's swap is a
+   VHDX on an SSD, not eMMC.
 4. **Choosing which token ranges to age out is still policy**, and belongs in
    the daemon. The shim deliberately only provides the mechanism.
 

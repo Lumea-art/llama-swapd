@@ -33,7 +33,8 @@ fi
 
 SOCK="$(mktemp -u -t kvshim-XXXXXX.sock)"
 WORK="$(mktemp -d -t kvshim-demo-XXXXXX)"
-trap 'kill "${SERVER_PID:-0}" 2>/dev/null; rm -rf "$WORK" "$SOCK"' EXIT
+cleanup() { [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null; rm -rf "$WORK" "${SOCK:-}"; }
+trap cleanup EXIT
 
 LD_PRELOAD="$SHIM" KVSHIM_SOCK="$SOCK" "$LLAMA_SERVER" \
     -m "$MODEL" -c "$CTX" -np 1 -t 2 --port "$PORT" --slot-save-path "$WORK" \

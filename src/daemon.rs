@@ -204,6 +204,16 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
         .wait_healthy(Duration::from_secs(cfg.llama.startup_timeout_secs))
         .await?;
 
+    // A crashed run leaves `<name>.kv.tmp` files behind; they are never valid
+    // slots, so clear them before the first save reuses the staging names.
+    if let Some(dir) = &cfg.llama.slot_dir {
+        match crate::swap::commit::gc_stale_staging(dir) {
+            Ok(0) => {}
+            Ok(n) => info!(removed = n, dir = %dir.display(), "collected stale save staging files"),
+            Err(e) => warn!(error = %e, dir = %dir.display(), "could not collect staging files"),
+        }
+    }
+
     let tracker = Arc::new(Mutex::new(SlotTracker::default()));
     let stats = Arc::new(Stats::default());
 
