@@ -16,20 +16,22 @@ Target: trigger mode < 10 ms from pressure onset.
 
 | Device | Kernel | Mode | trigger config | wake latency | notes |
 |---|---|---|---|---|---|
-| WSL2 x86, 24 vCPU | 6.18.33 WSL2 | sampling fallback (100 ms) | trigger registration rejected | not measurable here | tick 100.146 ms mean, 0.165 ms jitter over 189 samples; PSI counters stayed at 0 through 24 GiB of pressure |
+| WSL2 x86, 24 vCPU | 6.18.33 WSL2 | trigger, root (`some 50 ms / 1000 ms`) | registers and arms | not measurable here | `PSI trigger registered; waiting via poll()`; `some avg10` stayed at `0.00` through 24 GiB of pressure, so `poll()` never returns |
+| WSL2 x86, 24 vCPU | 6.18.33 WSL2 | sampling fallback (100 ms) | n/a | n/a | tick 100.146 ms mean, 0.165 ms peak-to-peak jitter over 189 samples |
 
-**Not measurable on this host, for two independent reasons.** Writing any PSI
-trigger to `/proc/pressure/memory` fails with `EINVAL` even though the file is
-`rw-rw-rw-` and the trigger string is well formed (`echo "some 50000 1000000" >`
-fails the same way), so trigger mode cannot be armed at all. Separately,
-`some avg10` never left `0.00` while a process allocated and touched 24 GiB of
-this 31 GiB box, so the kernel here does not expose memory-pressure accounting
-at all. `psi-test` falls back to sampling correctly, but there is nothing to
-wake on. Record this row on a native Linux host as root instead.
+**Trigger mode arms correctly; this host produces no pressure signal.** Run as
+root, `psi-test` registers the trigger and blocks in `poll()`. The unprivileged
+attempt fails with `EINVAL` rather than `EACCES`, which is easy to misread as a
+kernel that does not support triggers - it is not: the root run arming cleanly
+proves otherwise. What is missing is the accounting. With a process holding and
+touching 24 GiB of this 31 GiB box, `some avg10` stays at `0.00` for the whole
+window and no wake ever arrives. This WSL2 kernel does not do memory-stall
+accounting, so wake latency is **untestable here** rather than broken. Record
+this row on a native Linux host as root.
 
-What *is* measurable: the sampling fallback ticks at **100.146 ms mean with
-0.165 ms peak-to-peak jitter** over 189 samples, i.e. `--sample-ms` is honoured
-to within 0.2%.
+What *is* measurable is the sampling fallback: **100.146 ms mean with 0.165 ms
+peak-to-peak jitter** over 189 samples, i.e. `--sample-ms` is honoured to within
+0.2%.
 
 ## 2. Swap round-trip (`llama-swapd bench-dummy`)
 
@@ -44,7 +46,8 @@ the THP-vs-reclaim interaction from DESIGN.md §5.7.
 | WSL2 x86, 24 vCPU | off | file (ext4 `/tmp`) | 4 MiB | 2387-2600 | 2071-2133 | 0 | 0 |
 | WSL2 x86, 24 vCPU | on | file (ext4 `/tmp`) | 4 MiB | 2668-2709 | 5252-5347 | 0 | 0 |
 | WSL2 x86, 24 vCPU | inherit | file (ext4 `/tmp`) | 4 MiB | 2677-2795 | 1200-2180 | 0 | 0 |
-| WSL2 x86, 24 vCPU | off | zram raw | 4 MiB | not measured | not measured | - | - |
+| WSL2 x86, 24 vCPU | off | zram raw (512 MiB) | 4 MiB | 4036-6038 | 1106-1137 | 0 | 0 |
+| WSL2 x86, 24 vCPU | on | zram raw (512 MiB) | 4 MiB | 4307-6430 | 4904-5082 | 0 | 0 |
 
 Ranges are three rounds of `--size-mb 256 --block-mb 4 --rounds 3 --verify`.
 
@@ -55,10 +58,17 @@ PTE operations on both ends, which is what DESIGN.md §5.7 predicted. The
 `inherit` row (host default is `madvise`, so THP only when the mapping asks for
 it) lands between the two on restore and matches `off` on drop.
 
-Not measured: the zram-raw row needs `/dev/zram0`; no zram module is loaded and
-there is no root on this host, so the raw block-device comparison is still open.
+**zram writes faster than the file backend but restores slower.** The zram rows
+are root-only (`modprobe zram`, 512 MiB, algorithm `lzo-rle` - this kernel
+exposes only `lzo-rle` and `lzo`, not `lz4`). Writing a block to zram is a
+memcpy plus compression, so it beats the file backend (4.0-6.4 GiB/s against
+2.4-2.8 GiB/s), but every restored page pays decompression: with THP off, zram
+restores at 1.1 GiB/s, about half the file backend's 2.1 GiB/s. With THP on the
+gap closes to 4.9-5.1 GiB/s, still slightly under file+THP (5.2-5.3 GiB/s).
+
 The `file` rows are on ext4, not on a zram mount, so they represent the SSD tier
-rather than the compressed one.
+rather than the compressed one. `retained_pages=0` and `checksum_errors=0` in
+every row, so the pages really were dropped and the bytes really came back.
 
 Target: round-trip < 5 ms/MB on zram; retained = 0 (pages really dropped);
 checksum errors = 0.
@@ -83,6 +93,19 @@ The 48.9x is much larger than the paper's 2.1-5.5x because this is a CPU-only
 x86 box: prefill is compute-bound and slow here, while restore is a 24 MB file
 read. On a phone or a Jetson both sides move. Treat the ratio as an upper bound
 for this class of machine, not as a portable result.
+
+**Cold versus warm restore** (root; `sync; echo 3 > /proc/sys/vm/drop_caches`
+between the save and the restore, 24.7 MB slot):
+
+| page cache | restore |
+|---|---|
+| hot (the 6.3 ms row above) | 7.7 ms |
+| cold (dropped before restore) | **24.7 ms** |
+
+A cold restore is 3.2x slower than a warm one and still ~350x below the 8.5 s
+re-prefill, which is the number that survives on a real device. The 6.3 ms and
+5.9 ms figures elsewhere in this file are warm-cache numbers; quote 24.7 ms when
+the storage tier is actually cold.
 
 Reference points (from community measurements and the mzCache paper, your
 numbers will differ):
@@ -158,9 +181,8 @@ Caveats that keep this honest:
 - x86 with 4 threads and a 0.5B model is **not** an edge device. Absolute
   numbers will not transfer; the ratios are what to watch.
 - The slot directory was ext4, and the slot file was written moments before it
-  was restored, so restore reads were largely page-cache hits. A cold-cache
-  restore (drops caches between save and restore, needs root) would be slower -
-  that is the number to record on a real edge board.
+  was restored, so these restore reads were page-cache hits. The cold-cache
+  measurement is in §3: 24.7 ms instead of 7.7 ms for the same slot.
 - Prefill varied 7.4-11.0 s for `none` across the three runs because the host
   was shared; treat anything below ~30% as noise.
 
