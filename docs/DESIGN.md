@@ -210,13 +210,15 @@ Known limits, before this can be a default path:
    than trust the return code - which is what `shim_demo.sh` does.
 3. **The fault-in numbers above are a lower bound**: the test host's swap is a
    VHDX on an SSD, not eMMC.
-4. **Choosing which pages to age out is still policy**, and the pilot in
-   `bench.md` §6 shows it is not a detail: paging out the upper half of the KV
-   buffer cost ~10x more fault-in time (median +20 ms) than the lower half
-   (median +2 ms). Offsets do not map to layers or positions from outside the
-   engine, so the next step is tensor-level identification - interpose
-   `ggml_backend_alloc_ctx_tensors` to learn each tensor's name and offset -
-   rather than a heuristic over byte ranges.
+4. **Choosing which pages to age out is still policy, but it is now
+   expressible.** The shim identifies `cache_k_lN` / `cache_v_lN` by
+   interposing `ggml_backend_alloc_ctx_tensors_from_buft` (the entry point
+   libllama imports) and pages by *position range* across all KV tensors.
+   Measured cost is flat: oldest and newest halves of the conversation both
+   land within noise of zero (`bench.md` §6). The earlier "upper half of the
+   buffer is 10x worse" result did **not** survive tensor-level control - it was
+   an address-layout artifact - which is exactly why the policy belongs on
+   names and positions rather than on byte offsets.
 
 ## 7. Risks and mitigations
 

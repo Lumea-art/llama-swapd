@@ -29,6 +29,12 @@ const MIN_TRACKED_BYTES: usize = 4 * 1024 * 1024;
 const MADV_PAGEOUT: libc::c_int = 21;
 
 type PosixMemalign = unsafe extern "C" fn(*mut *mut c_void, usize, usize) -> libc::c_int;
+type AllocCtxTensors = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type GetFirstTensor = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type GetNextTensor = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type GetName = unsafe extern "C" fn(*const c_void) -> *const libc::c_char;
+type GetData = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+type Nbytes = unsafe extern "C" fn(*const c_void) -> usize;
 
 #[derive(Debug, Clone, Copy)]
 struct Alloc {
@@ -36,9 +42,38 @@ struct Alloc {
     size: usize,
 }
 
+/// One KV tensor, as ggml knows it: llama.cpp names them `cache_k_l0`,
+/// `cache_v_l0`, ... and lays each out position-major, so a byte offset inside
+/// the tensor is `position * kv_dim * type_size`.
+#[derive(Debug, Clone)]
+struct Tensor {
+    name: String,
+    ptr: usize,
+    nbytes: usize,
+}
+
+/// The ggml entry points tensor naming needs. Resolved as a set: if any is
+/// missing the shim keeps working at byte granularity instead of crashing.
+struct TensorApi {
+    alloc_ctx_tensors: AllocCtxTensors,
+    /// The variant libllama actually calls (verified with `nm -D` on
+    /// libllama.so.1, which imports `_from_buft` and not the plain one).
+    from_buft: Option<AllocCtxTensors>,
+    first: GetFirstTensor,
+    next: GetNextTensor,
+    name: GetName,
+    data: GetData,
+    nbytes: Nbytes,
+}
+
 struct Shim {
     real: PosixMemalign,
     allocs: Mutex<Vec<Alloc>>,
+    tensors: Mutex<Vec<Tensor>>,
+    /// Every tensor name seen, whether or not it looked like KV. Lets `tensors`
+    /// report "3 tensors, none of them cache_*" instead of a silent zero.
+    seen_names: Mutex<Vec<String>>,
+    api: Option<TensorApi>,
 }
 
 static SHIM: OnceLock<&'static Shim> = OnceLock::new();
@@ -54,10 +89,133 @@ fn shim() -> &'static Shim {
         let shim: &'static Shim = Box::leak(Box::new(Shim {
             real,
             allocs: Mutex::new(Vec::new()),
+            tensors: Mutex::new(Vec::new()),
+            seen_names: Mutex::new(Vec::new()),
+            api: resolve_tensor_api(),
         }));
         start_control_socket(shim);
         shim
     })
+}
+
+unsafe fn sym<T>(name: &std::ffi::CStr) -> Option<T> {
+    let p = libc::dlsym(libc::RTLD_NEXT, name.as_ptr());
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy(&p))
+    }
+}
+
+fn resolve_tensor_api() -> Option<TensorApi> {
+    unsafe {
+        Some(TensorApi {
+            alloc_ctx_tensors: sym(c"ggml_backend_alloc_ctx_tensors")?,
+            from_buft: sym(c"ggml_backend_alloc_ctx_tensors_from_buft"),
+            first: sym(c"ggml_get_first_tensor")?,
+            next: sym(c"ggml_get_next_tensor")?,
+            name: sym(c"ggml_get_name")?,
+            data: sym(c"ggml_get_data")?,
+            nbytes: sym(c"ggml_nbytes")?,
+        })
+    }
+}
+
+/// Walk the context's tensors and remember the KV ones by name.
+///
+/// # Safety
+/// `ctx` must be the context ggml just allocated tensors for, and `api` must be
+/// resolved against the same ggml build.
+unsafe fn collect_tensors(shim: &'static Shim, api: &TensorApi, ctx: *mut c_void) {
+    let mut tensor = (api.first)(ctx);
+    let mut found = Vec::new();
+    while !tensor.is_null() {
+        let name_ptr = (api.name)(tensor);
+        if !name_ptr.is_null() {
+            let name = std::ffi::CStr::from_ptr(name_ptr)
+                .to_string_lossy()
+                .into_owned();
+            {
+                let mut seen = shim.seen_names.lock().unwrap();
+                if seen.len() < 4096 && !seen.contains(&name) {
+                    seen.push(name.clone());
+                }
+            }
+            // ggml keeps an alias per KV tensor named "<name> (view)"; same
+            // address, same bytes. Counting both would page each range twice
+            // and double the reported total.
+            let is_kv = (name.starts_with("cache_k") || name.starts_with("cache_v"))
+                && !name.contains("(view)");
+            if is_kv {
+                let data = (api.data)(tensor) as usize;
+                let nbytes = (api.nbytes)(tensor);
+                if data != 0 && nbytes > 0 {
+                    found.push(Tensor {
+                        name,
+                        ptr: data,
+                        nbytes,
+                    });
+                }
+            }
+        }
+        tensor = (api.next)(ctx, tensor);
+    }
+    if !found.is_empty() {
+        let mut tensors = shim.tensors.lock().unwrap();
+        for t in found {
+            if !tensors
+                .iter()
+                .any(|e| e.ptr == t.ptr && e.nbytes == t.nbytes)
+            {
+                tensors.push(t);
+            }
+        }
+    }
+}
+
+/// Interpose the call that turns a context's tensors into one backend buffer -
+/// the moment the KV tensors exist and have their final addresses.
+///
+/// # Safety
+/// Same contract as ggml's function.
+#[no_mangle]
+pub unsafe extern "C" fn ggml_backend_alloc_ctx_tensors(
+    ctx: *mut c_void,
+    backend: *mut c_void,
+) -> *mut c_void {
+    let shim = shim();
+    let Some(api) = shim.api.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    let buffer = (api.alloc_ctx_tensors)(ctx, backend);
+    if !buffer.is_null() {
+        collect_tensors(shim, api, ctx);
+    }
+    buffer
+}
+
+/// Same idea as `ggml_backend_alloc_ctx_tensors`, for the entry point libllama
+/// actually uses.
+///
+/// # Safety
+/// Same contract as ggml's function.
+#[no_mangle]
+pub unsafe extern "C" fn ggml_backend_alloc_ctx_tensors_from_buft(
+    ctx: *mut c_void,
+    buft: *mut c_void,
+) -> *mut c_void {
+    let shim = shim();
+    let Some(api) = shim.api.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    let Some(from_buft) = api.from_buft else {
+        return std::ptr::null_mut();
+    };
+    let buffer = from_buft(ctx, buft);
+    if !buffer.is_null() {
+        collect_tensors(shim, api, ctx);
+    }
+    buffer
 }
 
 fn record(shim: &'static Shim, ptr: *mut c_void, size: usize) {
@@ -133,6 +291,68 @@ fn handle(shim: &'static Shim, line: &str) -> String {
             }
             s
         }
+        "tensors" => {
+            let tensors = shim.tensors.lock().unwrap();
+            let seen = shim.seen_names.lock().unwrap();
+            let mut out = format!("ok {}\ntotal {}\n", tensors.len(), seen.len());
+            for (i, t) in tensors.iter().enumerate() {
+                out.push_str(&format!("{} {} {:#x} {}\n", i, t.name, t.ptr, t.nbytes));
+            }
+            out
+        }
+        // Page out the same *position* range of every KV tensor. llama.cpp lays
+        // each cache tensor out position-major, so a fraction of the tensor is a
+        // fraction of the conversation - which is what "age out the oldest
+        // tokens" needs, and what raw byte offsets could not express.
+        "pageout-frac" => {
+            let start: u32 = match parts.next().and_then(|v| v.parse().ok()) {
+                Some(v) => v,
+                None => return "err usage: pageout-frac <start_pct> <end_pct>\n".to_owned(),
+            };
+            let end: u32 = match parts.next().and_then(|v| v.parse().ok()) {
+                Some(v) => v,
+                None => return "err usage: pageout-frac <start_pct> <end_pct>\n".to_owned(),
+            };
+            if start >= end || end > 100 {
+                return format!("err need 0 <= start < end <= 100, got {start}..{end}\n");
+            }
+            let tensors = shim.tensors.lock().unwrap().clone();
+            if tensors.is_empty() {
+                return "err no kv tensors identified\n".to_owned();
+            }
+            let page = 4096usize;
+            let mut paged = 0usize;
+            let mut failed = 0usize;
+            for t in &tensors {
+                let from = t.ptr + t.nbytes * start as usize / 100;
+                let to = t.ptr + t.nbytes * end as usize / 100;
+                // Tensors are 64-byte aligned, not page aligned: round the start
+                // up and the end down so the range stays inside this tensor.
+                let aligned_from = (from + page - 1) & !(page - 1);
+                let aligned_to = (to & !(page - 1)).min((t.ptr + t.nbytes) & !(page - 1));
+                if aligned_to <= aligned_from {
+                    continue;
+                }
+                let ret = unsafe {
+                    libc::madvise(
+                        aligned_from as *mut c_void,
+                        aligned_to - aligned_from,
+                        MADV_PAGEOUT,
+                    )
+                };
+                if ret == 0 {
+                    paged += aligned_to - aligned_from;
+                } else {
+                    failed += 1;
+                }
+            }
+            format!(
+                "ok paged_out {} tensors={} failed={}\n",
+                paged / 1024,
+                tensors.len(),
+                failed
+            )
+        }
         "pageout" => {
             let idx: usize = match parts.next().and_then(|v| v.parse().ok()) {
                 Some(v) => v,
@@ -180,6 +400,9 @@ mod tests {
         let shim: &'static Shim = Box::leak(Box::new(Shim {
             real: dummy_real,
             allocs: Mutex::new(Vec::new()),
+            tensors: Mutex::new(Vec::new()),
+            seen_names: Mutex::new(Vec::new()),
+            api: None,
         }));
         let mut buf = [0u8; 64];
         let ptr = buf.as_mut_ptr() as *mut c_void;
@@ -193,10 +416,68 @@ mod tests {
     }
 
     #[test]
+    fn pageout_frac_validates_its_range() {
+        let shim: &'static Shim = Box::leak(Box::new(Shim {
+            real: dummy_real,
+            allocs: Mutex::new(Vec::new()),
+            tensors: Mutex::new(Vec::new()),
+            seen_names: Mutex::new(Vec::new()),
+            api: None,
+        }));
+        assert!(handle(shim, "pageout-frac 0 50").contains("no kv tensors"));
+        assert!(handle(shim, "pageout-frac 50 50").starts_with("err need"));
+        assert!(handle(shim, "pageout-frac 0 101").starts_with("err need"));
+        assert!(handle(shim, "pageout-frac").starts_with("err usage"));
+        assert_eq!(handle(shim, "tensors"), "ok 0\ntotal 0\n");
+    }
+
+    #[test]
+    fn pageout_frac_covers_the_same_positions_of_every_tensor() {
+        // Two fake tensors of 400 pages each: 0..50% must touch 200 pages in
+        // both, and stop at the tensor's own end.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * 400 * 4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let shim: &'static Shim = Box::leak(Box::new(Shim {
+            real: dummy_real,
+            allocs: Mutex::new(Vec::new()),
+            seen_names: Mutex::new(vec!["cache_k_l0".into(), "cache_v_l0".into()]),
+            tensors: Mutex::new(vec![
+                Tensor {
+                    name: "cache_k_l0".into(),
+                    ptr: base,
+                    nbytes: 400 * 4096,
+                },
+                Tensor {
+                    name: "cache_v_l0".into(),
+                    ptr: base + 400 * 4096,
+                    nbytes: 400 * 4096,
+                },
+            ]),
+            api: None,
+        }));
+        let reply = handle(shim, "pageout-frac 0 50");
+        assert!(reply.starts_with("ok paged_out"), "{reply}");
+        assert!(reply.contains("tensors=2"), "{reply}");
+        assert_eq!(handle(shim, "tensors").lines().next(), Some("ok 2"));
+    }
+
+    #[test]
     fn bad_commands_are_rejected() {
         let shim: &'static Shim = Box::leak(Box::new(Shim {
             real: dummy_real,
             allocs: Mutex::new(Vec::new()),
+            tensors: Mutex::new(Vec::new()),
+            seen_names: Mutex::new(Vec::new()),
+            api: None,
         }));
         assert!(handle(shim, "pageout 0 0 4096").starts_with("err no allocation"));
         assert!(handle(shim, "pageout x").starts_with("err usage"));

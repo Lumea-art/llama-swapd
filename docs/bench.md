@@ -316,27 +316,37 @@ Caveats that matter before quoting this as an edge result:
   ranges to age out, and the TTFT-vs-ratio trade-off under a real workload, is
   the remaining V2b work.
 
-### Which pages? (pilot)
+### Which pages? Byte offsets vs named tensors
 
-The shim can page out any byte range, but the KV buffer is one flat allocation:
-nothing outside ggml knows which offsets are which layer or which positions. To
-see whether that matters, half the buffer was paged out from two different
-starting offsets, three runs each, 48 MiB in both cases:
+Two experiments, same request, same 48 MiB paged out.
 
-| pages paged out | delta per run | median |
+**A. Coarse byte offsets** (3 runs each): paging the lower half of the 96 MiB
+buffer cost a median **+2 ms**, the upper half a median **+20 ms**
+(runs +40/+20/-2). That looked like a 10x layer-order effect, and it is what an
+earlier commit in this repository claimed.
+
+**B. Named tensors and positions.** The shim now interposes
+`ggml_backend_alloc_ctx_tensors_from_buft` - the entry point `libllama` actually
+imports - and walks the context, recording `cache_k_l0` ... `cache_v_l23` with
+their addresses and sizes. `pageout-frac <start> <end>` pages the same
+*position* range of every KV tensor. Verified against b12844: 47 distinct KV
+tensors (2 MiB each = 8192 positions x 128 dims x 2 bytes, so position-major
+and therefore position-addressable), plus 47 `(view)` aliases that are deduped.
+
+| arm | runs (delta) | median |
 |---|---|---|
-| lower half (offset 0) | -13, +2, +3 ms | **+2 ms** |
-| upper half (offset 48 MiB) | +40, +20, -2 ms | **+20 ms** |
+| oldest half of positions (0-50%) | -3, -1, -0 ms | -1 ms |
+| newest half of positions (50-100%) | -1, -1, -3 ms | -1 ms |
 
-The spread is wide, but the medians differ by ~10x, and the same asymmetry
-showed up in the first single run (+3 ms vs +22 ms). So **the choice of pages is
-not free**: paging out the wrong half of the buffer costs an order of magnitude
-more than paging out the right half, on an otherwise identical request.
+Both are indistinguishable from zero.
 
-What this does *not* establish is which pages are "right". The asymmetry is
-plausibly layer ordering - later layers are touched later in the forward pass,
-so their faults are less overlapped with compute - but the offset-to-layer
-mapping is not observable from outside the engine. That is the argument for the
-next step being **tensor-level identification** (interposing
-`ggml_backend_alloc_ctx_tensors`, which sees tensor names and offsets) rather
-than a cleverer heuristic over raw byte offsets.
+**So the 10x difference in A was an artifact of address-space layout, not layer
+order.** A raw byte range does not correspond to a meaningful set of layers or
+positions - which tensors it happens to straddle varies with allocator layout -
+so the same 48 MiB can hit very different code paths. With named tensors the
+cost is flat and, more importantly, *predictable*.
+
+The value of tensor identification is therefore not "cheaper eviction" but
+"eviction you can reason about": the cost of paging positions is measurable and
+flat, so a policy can be written against positions and layers instead of byte
+offsets.
