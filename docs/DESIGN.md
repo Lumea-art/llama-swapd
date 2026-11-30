@@ -220,6 +220,31 @@ Known limits, before this can be a default path:
    an address-layout artifact - which is exactly why the policy belongs on
    names and positions rather than on byte offsets.
 
+### The cell primitives
+
+`tier_cells <c0> <c1>` and `drop_cells <c0> <c1>` address the KV pool by cell
+(one cell = one position of one layer's K and V), after the daemon sends
+`geometry <n_cells>` - `n_ctx` is visible in `/slots`, whereas tensor sizes
+alone cannot determine it. Verified against b12844 with `-c 8192 -np 2`:
+
+- `tier_cells 0 2048` moved exactly 23.8 MiB of the 96 MiB pool to swap (48
+  tensors, 0 failures), i.e. one quarter, as asked;
+- `drop_cells` frees those pages without faulting them back in, which is what a
+  slot reassignment needs - restoring the old conversation's pages just to zero
+  them is pure waste;
+- ranges are rounded in/out at page boundaries because tensors are 64-byte
+  aligned, not page aligned.
+
+**Open question: which cells belong to which slot.** Two experiments disagree.
+With two populated slots, tiering cells `[0, 2048)` was followed by a slot 1
+request that touched nothing (swap delta 0) and a slot 0 request that brought
+21 MiB back - suggesting the static partition `slot i = [i*C, (i+1)*C)` with
+`C = n_ctx / n_parallel`. But tiering `[4096, 6144)` was followed by a **slot 0**
+request that brought 24 MiB back, which that partition does not explain. Until
+the mapping is established with a definitive experiment, tiering is only
+unambiguous for `-np 1`, where slot 0 owns the whole pool - which is the mode
+policy v1 should ship in.
+
 ## 7. Risks and mitigations
 
 | Risk | Impact | Mitigation |

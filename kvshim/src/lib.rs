@@ -27,6 +27,10 @@ const MIN_TRACKED_BYTES: usize = 4 * 1024 * 1024;
 
 /// `MADV_PAGEOUT` (Linux 5.4+). libc does not expose it on every target.
 const MADV_PAGEOUT: libc::c_int = 21;
+/// `MADV_DONTNEED` (4): discard anonymous pages outright. Used when a slot is
+/// reassigned, where faulting the old conversation's pages back in just to
+/// zero them would be pure waste.
+const MADV_DONTNEED: libc::c_int = 4;
 
 type PosixMemalign = unsafe extern "C" fn(*mut *mut c_void, usize, usize) -> libc::c_int;
 type AllocCtxTensors = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
@@ -73,6 +77,10 @@ struct Shim {
     /// Every tensor name seen, whether or not it looked like KV. Lets `tensors`
     /// report "3 tensors, none of them cache_*" instead of a silent zero.
     seen_names: Mutex<Vec<String>>,
+    /// Total cells in the KV pool (`n_ctx`). The daemon knows this from
+    /// `/slots`; the shim does not try to infer it from tensor sizes because a
+    /// wrong guess would silently page the wrong cells.
+    n_cells: Mutex<usize>,
     api: Option<TensorApi>,
 }
 
@@ -91,6 +99,7 @@ fn shim() -> &'static Shim {
             allocs: Mutex::new(Vec::new()),
             tensors: Mutex::new(Vec::new()),
             seen_names: Mutex::new(Vec::new()),
+            n_cells: Mutex::new(0),
             api: resolve_tensor_api(),
         }));
         start_control_socket(shim);
@@ -304,6 +313,78 @@ fn handle(shim: &'static Shim, line: &str) -> String {
         // each cache tensor out position-major, so a fraction of the tensor is a
         // fraction of the conversation - which is what "age out the oldest
         // tokens" needs, and what raw byte offsets could not express.
+        // The daemon tells the shim the pool geometry once, so byte ranges can
+        // be expressed as cells. n_ctx is visible in /slots; tensor sizes alone
+        // do not determine it (n_cells = nbytes / (n_embd_kv * type_size), and
+        // neither of those is in the name).
+        "geometry" => {
+            let n: usize = match parts.next().and_then(|v| v.parse().ok()) {
+                Some(v) if v > 0 => v,
+                _ => return "err usage: geometry <n_cells>\n".to_owned(),
+            };
+            *shim.n_cells.lock().unwrap() = n;
+            format!("ok n_cells={n}\n")
+        }
+        "tier_cells" | "drop_cells" => {
+            // Both take a half-open cell range and apply it to every KV tensor:
+            // the cell axis is the same in all of them (llama.cpp lays each
+            // cache tensor out position-major), so one range covers K and V of
+            // every layer.
+            let advance = line.starts_with("tier");
+            let c0: usize = match parts.next().and_then(|v| v.parse().ok()) {
+                Some(v) => v,
+                None => return format!("err usage: {line}\n").to_owned(),
+            };
+            let c1: usize = match parts.next().and_then(|v| v.parse().ok()) {
+                Some(v) => v,
+                None => return format!("err usage: {line}\n").to_owned(),
+            };
+            let n_cells = *shim.n_cells.lock().unwrap();
+            if n_cells == 0 {
+                return "err call geometry <n_cells> first\n".to_owned();
+            }
+            if c0 >= c1 || c1 > n_cells {
+                return format!("err need 0 <= c0 < c1 <= {n_cells}, got {c0}..{c1}\n");
+            }
+            let tensors = shim.tensors.lock().unwrap().clone();
+            if tensors.is_empty() {
+                return "err no kv tensors identified\n".to_owned();
+            }
+            let page = 4096usize;
+            let advice = if advance { MADV_PAGEOUT } else { MADV_DONTNEED };
+            let mut touched = 0usize;
+            let mut failed = 0usize;
+            for t in &tensors {
+                let from = t.ptr + t.nbytes * c0 / n_cells;
+                let to = t.ptr + t.nbytes * c1 / n_cells;
+                let aligned_from = (from + page - 1) & !(page - 1);
+                let aligned_to = (to & !(page - 1)).min((t.ptr + t.nbytes) & !(page - 1));
+                if aligned_to <= aligned_from {
+                    continue;
+                }
+                let ret = unsafe {
+                    libc::madvise(
+                        aligned_from as *mut c_void,
+                        aligned_to - aligned_from,
+                        advice,
+                    )
+                };
+                if ret == 0 {
+                    touched += aligned_to - aligned_from;
+                } else {
+                    failed += 1;
+                }
+            }
+            format!(
+                "ok {} {} cells={}..{} tensors={} failed={}\n",
+                if advance { "paged_out" } else { "dropped" },
+                touched / 1024,
+                c0,
+                c1,
+                tensors.len(),
+                failed
+            )
+        }
         "pageout-frac" => {
             let start: u32 = match parts.next().and_then(|v| v.parse().ok()) {
                 Some(v) => v,
@@ -402,6 +483,7 @@ mod tests {
             allocs: Mutex::new(Vec::new()),
             tensors: Mutex::new(Vec::new()),
             seen_names: Mutex::new(Vec::new()),
+            n_cells: Mutex::new(0),
             api: None,
         }));
         let mut buf = [0u8; 64];
@@ -416,12 +498,72 @@ mod tests {
     }
 
     #[test]
+    fn cell_commands_require_geometry_first() {
+        let shim: &'static Shim = Box::leak(Box::new(Shim {
+            real: dummy_real,
+            allocs: Mutex::new(Vec::new()),
+            tensors: Mutex::new(Vec::new()),
+            seen_names: Mutex::new(Vec::new()),
+            n_cells: Mutex::new(0),
+            api: None,
+        }));
+        assert!(handle(shim, "tier_cells 0 10").contains("geometry"));
+        assert_eq!(handle(shim, "geometry 100"), "ok n_cells=100\n");
+        assert!(handle(shim, "tier_cells 10 10").starts_with("err need"));
+        assert!(handle(shim, "tier_cells 0 101").starts_with("err need"));
+        assert!(handle(shim, "tier_cells 0 10").contains("no kv tensors"));
+    }
+
+    #[test]
+    fn tier_and_drop_reach_every_tensor() {
+        // Two 2 MiB tensors, 512 cells each: tiering 128..256 must touch the
+        // same quarter of both.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                2 * 2 * 1024 * 1024,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let shim: &'static Shim = Box::leak(Box::new(Shim {
+            real: dummy_real,
+            allocs: Mutex::new(Vec::new()),
+            tensors: Mutex::new(vec![
+                Tensor {
+                    name: "cache_k_l0".into(),
+                    ptr: base,
+                    nbytes: 2 << 20,
+                },
+                Tensor {
+                    name: "cache_v_l0".into(),
+                    ptr: base + (2 << 20),
+                    nbytes: 2 << 20,
+                },
+            ]),
+            seen_names: Mutex::new(Vec::new()),
+            n_cells: Mutex::new(0),
+            api: None,
+        }));
+        handle(shim, "geometry 512");
+        let tiered = handle(shim, "tier_cells 128 256");
+        assert!(tiered.starts_with("ok paged_out"), "{tiered}");
+        assert!(tiered.contains("tensors=2"), "{tiered}");
+        let dropped = handle(shim, "drop_cells 0 512");
+        assert!(dropped.starts_with("ok dropped"), "{dropped}");
+    }
+
+    #[test]
     fn pageout_frac_validates_its_range() {
         let shim: &'static Shim = Box::leak(Box::new(Shim {
             real: dummy_real,
             allocs: Mutex::new(Vec::new()),
             tensors: Mutex::new(Vec::new()),
             seen_names: Mutex::new(Vec::new()),
+            n_cells: Mutex::new(0),
             api: None,
         }));
         assert!(handle(shim, "pageout-frac 0 50").contains("no kv tensors"));
@@ -450,6 +592,7 @@ mod tests {
             real: dummy_real,
             allocs: Mutex::new(Vec::new()),
             seen_names: Mutex::new(vec!["cache_k_l0".into(), "cache_v_l0".into()]),
+            n_cells: Mutex::new(800),
             tensors: Mutex::new(vec![
                 Tensor {
                     name: "cache_k_l0".into(),
@@ -477,6 +620,7 @@ mod tests {
             allocs: Mutex::new(Vec::new()),
             tensors: Mutex::new(Vec::new()),
             seen_names: Mutex::new(Vec::new()),
+            n_cells: Mutex::new(0),
             api: None,
         }));
         assert!(handle(shim, "pageout 0 0 4096").starts_with("err no allocation"));
