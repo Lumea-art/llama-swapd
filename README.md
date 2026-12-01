@@ -133,6 +133,26 @@ MODEL=<model>.gguf tools/bench_matrix.sh
 
 Recorded numbers live in [docs/bench.md](docs/bench.md).
 
+### V2a shim: what can be paged out
+
+`tools/shim_demo.sh` proves the mechanism end to end. The control socket it
+opens (`KVSHIM_SOCK`) also exposes the primitives a policy will use. It is a
+line protocol on a Unix socket:
+
+| command | effect |
+|---|---|
+| `geometry <n_cells>` | tell the shim the pool size (`n_ctx`, visible in `/slots`); tensor sizes alone cannot determine it |
+| `tensors` | list `cache_k_lN` / `cache_v_lN` with address and size |
+| `tier_cells <c0> <c1>` | `MADV_PAGEOUT` those positions in every KV tensor |
+| `drop_cells <c0> <c1>` | `MADV_DONTNEED` instead: discard, do not page back in |
+| `pageout <idx> <off> <len>` | raw byte range of one tracked allocation |
+| `pageout-frac <start%> <end%>` | a position fraction across all KV tensors |
+
+`drop_cells` is what a slot reassignment wants — faulting the previous
+conversation's pages back in just to zero them is wasted I/O. Cell ranges are
+only unambiguous for `-np 1` today; which slot owns which cells is an open
+question, recorded in [DESIGN.md §6](docs/DESIGN.md).
+
 ## Configuration
 
 Every field is optional and defaults are built in; see
