@@ -144,6 +144,11 @@ MODEL=<model>.gguf tools/pageout_curve.sh   # eviction-ratio curve (FRACTIONS="0
 MODEL=<model>.gguf tools/e2e_identity.sh    # two conversations -> two slots
 ```
 
+They start their own llama-server, so `LLAMA_SERVER` (default `llama-server`) must
+be on `PATH`, the shim must be built (`cargo build --release -p kvshim`), and
+`shim_demo.sh`/`pageout_curve.sh` need configured swap: `MADV_PAGEOUT` has to have
+somewhere to put the pages. `e2e_identity.sh` only needs the binary and a model.
+
 ### V2a shim: what can be paged out
 
 `tools/shim_demo.sh` proves the mechanism end to end. The control socket it
