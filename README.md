@@ -133,6 +133,17 @@ MODEL=<model>.gguf tools/bench_matrix.sh
 
 Recorded numbers live in [docs/bench.md](docs/bench.md).
 
+### Real-model harnesses
+
+Three harnesses need a llama-server binary and a GGUF; they are what the V2a
+numbers in [docs/bench.md](docs/bench.md) §6 come from:
+
+```bash
+MODEL=<model>.gguf tools/shim_demo.sh       # page KV out, prove smaps moved
+MODEL=<model>.gguf tools/pageout_curve.sh   # eviction-ratio curve (FRACTIONS="0 25 50 75 100")
+MODEL=<model>.gguf tools/e2e_identity.sh    # two conversations -> two slots
+```
+
 ### V2a shim: what can be paged out
 
 `tools/shim_demo.sh` proves the mechanism end to end. The control socket it
